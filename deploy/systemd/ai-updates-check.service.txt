@@ -1,0 +1,10 @@
+# /etc/systemd/system/ai-updates-check.service
+# r940-ai 2026-12-07: tell the user on Telegram about new apt/snap updates (nothing is installed automatically)
+[Unit]
+Description=Check for updates and notify on Telegram (no install)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/ai-updates-check.py

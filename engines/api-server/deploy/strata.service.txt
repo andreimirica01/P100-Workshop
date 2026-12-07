@@ -1,0 +1,25 @@
+# /etc/systemd/system/strata.service
+[Unit]
+Description=Strata AI server (Swift 1.5 IQ3_XXS on 2x Tesla P100)
+After=network-online.target gpu-tune.service
+Wants=network-online.target gpu-tune.service
+
+[Service]
+Type=simple
+User=<user>
+Group=<user>
+WorkingDirectory=/home/<user>/engines/strata/Strata
+ExecStart=/home/<user>/engines/strata/Strata/run-swift-iq3_xxs.sh
+
+# Strata pins/locks the expert arena and the PLE table in RAM (default memlock limit is 0 for services)
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+
+Restart=on-failure
+RestartSec=10
+# a cold boot reads ~76 GB of model from disk before the server answers
+TimeoutStartSec=900
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

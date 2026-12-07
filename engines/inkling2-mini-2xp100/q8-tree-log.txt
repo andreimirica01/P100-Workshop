@@ -1,0 +1,6 @@
+e12d1fd 2026-11-27 Inkling 2: an agent's step never ends without a word (p77): a reply with tools but neither text nor a call gets a system message once
+0bf52fd 2026-11-27 Inkling 2: sampling as a choice, greedy by default (p76): temperature, min-p and seed by request with INK2_SAMPLING=1
+d78063c 2026-11-27 Inkling 2: pictures of DFlash 2 (56 prompts at 512k: 91.7 -> 99.3 tok/s, English 93.0 -> 106.7; one P100 and several chats at once) in the guide's section of 27 Nov
+8b715f5 2026-11-27 Inkling 2: DFlash 2, a second drafter, 8 % faster writing (15 % in English), and a budget for the reasoning (p74, p75)
+d032213 2026-11-27 Inkling 2: writing up to 18 % faster deep in a chat, the same output (p70, p72: the full layers' int8 K and V rows read up front)
+d5d12ba 2026-11-27 Inkling 2: a looping tool call is cut and the model writes on after a system message; /slots says how far a prompt is read

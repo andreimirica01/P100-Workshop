@@ -1,0 +1,54 @@
+From 0600fe49e8c35ce4abbbf7070d740ccc144e1dcb Mon Sep 17 00:00:00 2001
+From: Mechageo <65092962+Keoian@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:08:28 -0700
+Subject: [PATCH 07/12] FNX_FOLD_ALL: one launch a layer less when every expert
+ is on the cards (#29)
+
+Keoian's FNX_FOLD_ALL=1 (set in the Qwen4 768k template): the router's last blocks write the window's f16 rows also when no expert is missing. Byte-identical with and without; Qwen4 fresh writing +1 % on their 2 x P100 at 150 W.
+
+(cherry picked from commit 3485d20bd5d906cfa3974572bcc8d612c6cff206)
+---
+ docs/SWITCHES.md     | 1 +
+ engine/src/engine.cu | 7 +++++--
+ 2 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/docs/SWITCHES.md b/docs/SWITCHES.md
+index 3e3f6a2..a280413 100644
+--- a/docs/SWITCHES.md
++++ b/docs/SWITCHES.md
+@@ -42,6 +42,7 @@ says otherwise, the speed effects were measured on earlier builds of this engine
+ | `FNX_PF_CONV` | 3 | 0 | ours | the prompt path's `hc` read without needless f32/f16 conversions (bits 1, 2) | none | with the next two: long read 838 → 879, fresh +1.6 % (`split59`) |
+ | `FNX_QSA_TILE` | 1 | 0 | ours | attention-selection scores computed in tiles | none | (above) |
+ | `FNX_FOLD` | 7 | 0 | ours | small window launches folded into their neighbours (bits 1, 2, 4) | none | (above) |
++| `FNX_FOLD_ALL` | 1 (Qwen4 profile) | 0 | ours | `FNX_FOLD` bit 2 also on windows that miss no expert (every expert on the cards): the f32-to-f16 launch of each layer goes into the router's blocks | none | Qwen4-35B-A3B, 150 W: fresh 120.0 → 121.3 tok/s |
+ | `FNX_QSA_SEL` | 1 | 0 | ours | attention selection: a lower bound from the top 1,024 first, then work on candidates only | none | reads at 279k → 505k tokens +14.2 %; below 60k in the noise |
+ | `FNX_PF_PREP` | 1 | 0 | ours | `k_hcb_prep` loads a row's four streams before the first block sum | none | part of the 835 → 906 step |
+ | `FNX_PF_STAGE_ALL`, `FNX_PF_STAGE_MIB`, `FNX_PF_TAIL_MIB` | 1, 1024, 3000 | 0, 384, 2450 | ours (`STAGE_MIB`: Strata) | while reading, the staging buffer holds every missing expert of the largest layer (568 MiB), so no expert is read across PCIe in place; `TAIL` must cover two staging buffers and the lent buffers | none | part of the 835 → 906 step |
+diff --git a/engine/src/engine.cu b/engine/src/engine.cu
+index 329d70c..da7ca94 100644
+--- a/engine/src/engine.cu
++++ b/engine/src/engine.cu
+@@ -1710,7 +1710,10 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+     if (cpu_sp) rt.cpu_list = b.cpu_list, rt.cpu_share = cpu_share_t;
+     if (cpu_sp || (!cpu && over && dma && (fold & 1)))
+         rt.box = p100_dma_box(b.dma), rt.dev = p100_dma_dev(b.dma), rt.gu_bytes = L.gu_e_stride, rt.dn_bytes = L.down_e_stride;
+-    if (over && (fold & 2) && !lat) rt.xh = b.xh16;
++    // FNX_FOLD_ALL=1: FNX_FOLD 2 also when no expert is missing (every expert on the cards: the window does not take the
++    // overlap path, and ran p100_f32_f16 as a launch of its own every layer; the router's blocks write the same halves)
++    static const bool fold_all = env_int("FNX_FOLD_ALL", 0) != 0;
++    if ((over || (fold_all && b.xh16 && !sh_in)) && (fold & 2) && !lat) rt.xh = b.xh16;
+     prof_mark(b, PK_ROUTER);
+     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
+                  lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, &rt);
+@@ -1814,7 +1817,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+     } else if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
+     else if (b.xh16) {
+         if (lat) lat_in();
+-        else p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
++        else if (!rt.xh) p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
+         p100_moe_rows(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, b.st);
+     } else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
+     if (!over) prof_mark(b, PK_DOWN);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,79 @@
+diff --git a/serve/server.py b/serve/server.py
+index 768f6bc..285afce 100644
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -4236,7 +4236,8 @@ class Service:
+         # since the server started (the Monitor's totals, issue #35)
+         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
+                        "prompt_ms": 0.0, "decode_ms": 0.0,
+-                       "drafts_offered": 0, "drafts_accepted": 0}   # #457: the MTP drafts, summed where reported
++                       "drafts_offered": 0, "drafts_accepted": 0,   # #457: the MTP drafts, summed where reported
++                       "hits": 0, "lookups": 0}   # the expert cache's decode hits, summed where reported
+         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
+         # /metrics/prometheus' two throughput gauges need the totals as they stood at the last scrape, because
+         # llama.cpp averages them over the window between two scrapes (#2341).
+@@ -5926,6 +5927,8 @@ class Service:
+                             t["decode_ms"] += last.get("decode_ms") or 0.0
+                             t["drafts_offered"] += last.get("drafts_offered") or 0
+                             t["drafts_accepted"] += last.get("drafts_accepted") or 0
++                            t["hits"] = t.get("hits", 0) + (last.get("hits") or 0)
++                            t["lookups"] = t.get("lookups", 0) + (last.get("lookups") or 0)
+                             ft0 = st.get("first_token")             # this request's own (#465: one per request)
+                             self.latencies.observe(ft0 - started if ft0 else None, n,
+                                                    (last.get("decode_ms") or 0.0) / 1000, time.time() - started)
+diff --git a/serve/web/app.js b/serve/web/app.js
+index 6c7d518..a7e37f1 100644
+--- a/serve/web/app.js
++++ b/serve/web/app.js
+@@ -410,8 +410,10 @@ function renderTotals(t) {
+   const read = t.prompt_tokens - t.reused;
+   const pSpeed = t.prompt_ms > 0 && read > 0 ? ` at ${fmt(read / (t.prompt_ms / 1000))} tok/s` : "";
+   const oSpeed = t.decode_ms > 0 && t.output_tokens > 0 ? ` at ${fmt(t.output_tokens / (t.decode_ms / 1000), 1)} tok/s` : "";
++  const hitTxt = t.lookups > 0 ? ` · expert cache ${(100 * t.hits / t.lookups).toFixed(1)}% hit` : "";
++  const draftTxt = t.drafts_offered > 0 ? ` · drafts ${(100 * t.drafts_accepted / t.drafts_offered).toFixed(1)}% accepted` : "";
+   return `Since ${since}: ${fmt(t.requests)} requests · ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ` +
+-         `${fmt(t.output_tokens)} written${oSpeed}`;
++         `${fmt(t.output_tokens)} written${oSpeed}${hitTxt}${draftTxt}`;
+ }
+ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
+   // model state
+@@ -527,7 +529,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
+   // recent requests
+   const body = $("req-body");
+   if (!requests.length) {
+-    body.innerHTML = `<tr><td colspan="9" class="muted">No requests yet</td></tr>`;
++    body.innerHTML = `<tr><td colspan="10" class="muted">No requests yet</td></tr>`;
+   } else {
+     const badge = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
+                    disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"],
+@@ -539,12 +541,14 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
+       // #588: the VRAM share; the PCIe share (--pcie-frac) beside it when there is one
+       const hit = r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%` +
+         (r.pcie_share ? ` <span class="muted" title="routed experts the GPU read over PCIe (--pcie-frac) or another GPU computed">+${(r.pcie_share * 100).toFixed(1)}% PCIe</span>` : "");
++      const drafts = r.drafts_offered ? `${(100 * (r.drafts_accepted || 0) / r.drafts_offered).toFixed(1)}%` +
++        ` <span class="muted">${fmt(r.drafts_accepted)}/${fmt(r.drafts_offered)}</span>` : "–";
+       // Reused tokens are not prefetched again. Match the Monitor's existing Prefill metric.
+       const fresh = r.prompt_tokens == null ? null : Math.max(0, r.prompt_tokens - (r.reused || 0));
+       const prefillRate = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
+       return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
+         <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>
+-        <td class="num">${hit}</td><td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
++        <td class="num">${drafts}</td><td class="num">${hit}</td><td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
+     }).join("");
+   }
+   const all = $("req-all");
+diff --git a/serve/web/index.html b/serve/web/index.html
+index 4de2fc4..601a5d8 100644
+--- a/serve/web/index.html
++++ b/serve/web/index.html
+@@ -161,8 +161,8 @@
+           <div class="table-wrap" id="req-wrap">
+             <table class="st-table">
+               <thead><tr><th>Time</th><th>Status</th><th class="num">Prompt</th><th class="num">Reused</th><th class="num">Output</th>
+-                <th class="num" title="New prompt tokens per second, excluding reused cache tokens (engine prompt time)">Prefill t/s</th><th class="num">Decode t/s</th><th class="num" title="While writing the answer: the share of the experts looked up that were already in VRAM. Experts the GPU read over PCIe (--pcie-frac) are not counted in it; their share of all routed experts is shown after it (+N% PCIe)">VRAM hit rate</th><th class="num">Duration</th></tr></thead>
+-              <tbody id="req-body"><tr><td colspan="9" class="muted">No requests yet</td></tr></tbody>
++                <th class="num" title="New prompt tokens per second, excluding reused cache tokens (engine prompt time)">Prefill t/s</th><th class="num">Decode t/s</th><th class="num" title="MTP and prompt-lookup draft tokens the model accepted, of those drafted">Drafts accepted</th><th class="num" title="While writing the answer: the share of the experts looked up that were already in VRAM. Experts the GPU read over PCIe (--pcie-frac) are not counted in it; their share of all routed experts is shown after it (+N% PCIe)">VRAM hit rate</th><th class="num">Duration</th></tr></thead>
++              <tbody id="req-body"><tr><td colspan="10" class="muted">No requests yet</td></tr></tbody>
+             </table>
+           </div>
+           <p class="muted req-totals" id="req-totals"></p>

@@ -1,0 +1,15 @@
+# /etc/systemd/system/ai-switch.service
+# /etc/systemd/system/ai-switch.service - the model switch page on :8070 (see ai_switch.py)
+[Unit]
+Description=AI switch page: picks strata, strata-split or llama27b for :8080
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=<user>
+ExecStart=/usr/bin/python3 /home/<user>/ai-switch/ai_switch.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

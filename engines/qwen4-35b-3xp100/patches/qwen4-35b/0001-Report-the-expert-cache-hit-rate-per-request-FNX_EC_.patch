@@ -1,0 +1,199 @@
+From 5628a616884c0c714026c4d1ee374a82946589c1 Mon Sep 17 00:00:00 2001
+From: andreimirica01 <andreimirica01@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 20:23:08 +0200
+Subject: [PATCH 1/6] Report the expert cache hit rate per request
+ (FNX_EC_STAT)
+
+Card 0 counts each decode window's distinct routed experts and the ones
+copied in at the plan; sfnx appends hits and lookups to DONE (fields 9
+and 10, which serve/server.py already reads) and logs the rate. Counts
+only: no expert, slot or row changes. FNX_EC_STAT=0 turns it off.
+Deployed as build/3-ecstat on 2026-12-03 (92.3% and 91.3% hit on two
+short test prompts, decode speed unchanged).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/engine.cu     | 15 +++++++++++++++
+ engine/src/engine.hpp    |  3 +++
+ engine/src/p100_moe.cu   | 26 ++++++++++++++++++++++++++
+ engine/src/p100_over.hpp |  2 ++
+ engine/src/session.cpp   |  6 ++++++
+ engine/src/session.hpp   |  2 ++
+ engine/tools/sfnx.cpp    |  8 ++++++++
+ 7 files changed, 62 insertions(+)
+
+diff --git a/engine/src/engine.cu b/engine/src/engine.cu
+index ea250c9..c3ef864 100644
+--- a/engine/src/engine.cu
++++ b/engine/src/engine.cu
+@@ -437,6 +437,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+         std::memset(memo_stat_, 0, 8 * sizeof(unsigned long long));
+         std::fprintf(stderr, "fnx: memo: %d positions (%.0f MiB), FNX_NOC_FILE / FNX_MEMO decides\n", memo_cap_, n * 2.0 / (1 << 20));
+     }
++    if (!cb_.empty() && env_int("FNX_EC_STAT", 1) != 0) {   // ec_stat_patch: the expert cache's hit counts for the web UI
++        void* p = nullptr;
++        ck(cudaHostAlloc(&p, 4 * sizeof(unsigned long long), cudaHostAllocMapped | cudaHostAllocPortable), "ec stat");
++        ec_stat_ = (unsigned long long*) p;
++        std::memset(ec_stat_, 0, 4 * sizeof(unsigned long long));
++    }
+     if (prefetch_) {
+         prefetch_want_ = (int) std::max<long long>(0, std::min<long long>(TOPK, env_int("FNX_PREFETCH_WANT", TOPK)));
+         prefetch_min_t_ = (int) std::max<long long>(1, std::min<long long>(MAXT, env_int("FNX_PREFETCH_MIN_T", 1)));
+@@ -1136,6 +1142,12 @@ void Engine::ensure_pages_of(int lane, int n_pos) {
+     }
+ }
+ 
++std::vector<unsigned long long> Engine::ec_counts() const {
++    if (!ec_stat_) return {};
++    const volatile unsigned long long* s = ec_stat_;
++    return {s[0], s[1], s[2]};
++}
++
+ std::vector<unsigned long long> Engine::probe_counts() const {
+     const CardBuf& b = *cb_[0];
+     if (!b.probe_cnt) return {};
+@@ -1747,6 +1759,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+     if (memo_stat_ && &b == cb_[0] && lyr >= 0 && lyr < NL && cache_live() && b.memo_guess)   // memo_patch.py: the counts of fnx: noc
+         memo_stat(b.topi, b.memo_guess, b.memo_probe, b.cache_list, lyr, T,
+                   prefetch_ && T >= prefetch_min_t_ && over && dma && !sh_in && lyr + 1 < NL, b.pf_list, memo_stat_, b.st);
++    if (ec_stat_ && &b == cb_[0] && lyr >= 0 && lyr < NL)   // ec_stat_patch: counts only (with !live every expert is in a slot)
++        ec_stat(b.topi, T, live ? b.cache_list : nullptr,
++                prefetch_ && T >= prefetch_min_t_ && over && dma && !sh_in && lyr + 1 < NL, b.pf_list, ec_stat_, b.st);
+     prof_mark(b, PK_SUM);
+     RingMoe m;
+     m.part = b.part;
+diff --git a/engine/src/engine.hpp b/engine/src/engine.hpp
+index e423579..4c7f18e 100644
+--- a/engine/src/engine.hpp
++++ b/engine/src/engine.hpp
+@@ -136,6 +136,8 @@ public:
+     std::vector<unsigned> route_counts() const;
+     // FNX_PREFETCH_PROBE: distinct experts picked, guessed by the layer before's router, both, and layer-windows
+     std::vector<unsigned long long> probe_counts() const;
++    // FNX_EC_STAT (default on): card 0's expert cache counts since the load: looked up, missing, copied ahead (empty when off)
++    std::vector<unsigned long long> ec_counts() const;
+     // with FNX_ROUTE_TRACE=M: decode's picks in order, layer << 16 | expert (a window's layers run 0 .. NL - 1)
+     std::vector<unsigned> route_trace(size_t from = 0) const;   // the picks from index `from` on
+     void use_lane(int i);
+@@ -404,6 +406,7 @@ private:
+     int memo_src_ = -1;
+     int* memo_h_ = nullptr;                  // the window's guesses, built on the host ([NL][MAXT][TOPK] + 1)
+     unsigned long long* memo_stat_ = nullptr;   // mapped, card 0's k_memo_stat counts
++    unsigned long long* ec_stat_ = nullptr;     // mapped, card 0's k_ec_stat counts (FNX_EC_STAT)
+     void memo_tags(int pos, const int* tokens, int n);
+     int pf_fill_cnt_[EC_POOLS] = {}, pf_fill_to_[EC_POOLS] = {};   // each pool's slots back from the read; how many the windows take
+     int pf_refill_mode() const;
+diff --git a/engine/src/p100_moe.cu b/engine/src/p100_moe.cu
+index cbefabc..e7984d8 100644
+--- a/engine/src/p100_moe.cu
++++ b/engine/src/p100_moe.cu
+@@ -749,4 +749,30 @@ void memo_stat(const int* topi, const int* mg, const int* probe, const int* cach
+                unsigned long long* stat, void* st) {
+     k_memo_stat<<<1, 32, 0, (cudaStream_t) st>>>(topi, mg, probe, cache_list, layer, T, pf_n, pf_list, stat);
+ }
++namespace {
++// FNX_EC_STAT (ec_stat_patch): the expert cache's counts for the web UI's hit rate. stat: [0] experts looked up (a window's
++// distinct picks a layer), [1] of them missing at the plan (copied in over PCIe before the layer's rows), [2] guessed
++// experts copied ahead for the next layer. Counts only: no expert, slot or row changes
++__global__ void __launch_bounds__(32) k_ec_stat(const int* __restrict__ topi, int T, const int* __restrict__ cache_list, int pf_n,
++                                                const int* __restrict__ pf_list, unsigned long long* stat) {
++    __shared__ unsigned seen[NEXP / 32];
++    const int lane = threadIdx.x;
++    for (int i = lane; i < NEXP / 32; i += 32) seen[i] = 0;
++    __syncwarp();
++    for (int i = lane; i < T * TOPK; i += 32)
++        if (const int e = topi[i]; e >= 0 && e < NEXP) atomicOr(&seen[e >> 5], 1u << (e & 31));
++    __syncwarp();
++    int n = 0;
++    for (int i = lane; i < NEXP / 32; i += 32) n += __popc(seen[i]);
++    for (int o = 16; o; o >>= 1) n += __shfl_xor_sync(0xffffffffu, n, o);
++    if (lane == 0) {
++        stat[0] += (unsigned long long) n;
++        if (cache_list) stat[1] += (unsigned long long) min(cache_list[0], n);
++        if (pf_n && pf_list) stat[2] += (unsigned long long) pf_list[0];
++    }
++}
++}  // namespace
++void ec_stat(const int* topi, int T, const int* cache_list, int pf_n, const int* pf_list, unsigned long long* stat, void* st) {
++    k_ec_stat<<<1, 32, 0, (cudaStream_t) st>>>(topi, T, cache_list, pf_n, pf_list, stat);
++}
+ }  // namespace fnx
+diff --git a/engine/src/p100_over.hpp b/engine/src/p100_over.hpp
+index 0575a42..be644d2 100644
+--- a/engine/src/p100_over.hpp
++++ b/engine/src/p100_over.hpp
+@@ -24,6 +24,8 @@ void memo_put_rows(const int* topi, int C, int pos0, int layer, uint16_t* memo,
+ void memo_merge(const int* mg, int layer, int T, int* guess, void* st);
+ void memo_stat(const int* topi, const int* mg, const int* probe, const int* cache_list, int layer, int T, int pf_n, const int* pf_list,
+                unsigned long long* stat, void* st);
++// FNX_EC_STAT: a decode window's expert cache counts, card 0 (stat: looked up, missing, copied ahead; mapped host memory)
++void ec_stat(const int* topi, int T, const int* cache_list, int pf_n, const int* pf_list, unsigned long long* stat, void* st);
+ void p100_dma_wait2_gu(void* h, void* st);
+ // split 2 (perexp_patch.py): the copier's per-expert words (part 0: gate|up, 1: down; [DMA_MAX]), the list's number and the error word,
+ // and phase 2 with its blocks waiting for their expert's part
+diff --git a/engine/src/session.cpp b/engine/src/session.cpp
+index 6145b16..aee7ed5 100644
+--- a/engine/src/session.cpp
++++ b/engine/src/session.cpp
+@@ -482,6 +482,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+     std::mt19937_64 rng(s.seed ? *s.seed : std::random_device{}());
+     std::uniform_real_distribution<double> unif(0.0, 1.0);
+     const auto t0 = std::chrono::steady_clock::now();
++    const std::vector<unsigned long long> ec0 = e_.ec_counts();   // ec_stat_patch
+     timing_ = &st;
+     std::vector<int> ctx(prompt_);   // every token so far, the next window's first row last
+     int x = prompt_.back();
+@@ -665,6 +666,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+     prompt_.clear();
+     timing_ = nullptr;
+     st.decode_ms = ms_since(t0);
++    if (const std::vector<unsigned long long> ec1 = e_.ec_counts(); ec1.size() == 3 && ec0.size() == 3) {   // ec_stat_patch
++        st.ec_lookups = ec1[0] - ec0[0];
++        st.ec_misses = ec1[1] - ec0[1];
++        st.ec_ahead = ec1[2] - ec0[2];
++    }
+     e_.noc_report();   // memo_patch.py
+     return fin;
+ }
+diff --git a/engine/src/session.hpp b/engine/src/session.hpp
+index c6b6426..1d804c9 100644
+--- a/engine/src/session.hpp
++++ b/engine/src/session.hpp
+@@ -67,6 +67,8 @@ struct GenStats {
+     double verify_ms = 0, verify_gpu_ms = 0, launch_ms = 0, draft_ms = 0, draft_gpu_ms = 0, commit_ms = 0;
+     double embed_ms = 0;
+     int draft_calls = 0;
++    // FNX_EC_STAT: decode's expert cache counts (experts looked up, missing at the plan, copied ahead); lookups 0: not counted
++    unsigned long long ec_lookups = 0, ec_misses = 0, ec_ahead = 0;
+ };
+ 
+ // a prompt's cache hints (Strata's GEN keys)
+diff --git a/engine/tools/sfnx.cpp b/engine/tools/sfnx.cpp
+index 842dec5..073c714 100644
+--- a/engine/tools/sfnx.cpp
++++ b/engine/tools/sfnx.cpp
+@@ -795,6 +795,11 @@ struct Server {
+         char buf[256];
+         std::snprintf(buf, sizeof buf, "DONE %d %d %.1f %.1f %s %ld %ld %d", st.generated, st.prompt_tokens, st.prompt_ms, st.decode_ms,
+                       fnx::finish_name(f), st.drafts_accepted, st.drafts_offered, st.reused);
++        // ec_stat_patch: the front end's hits and lookups (positional fields 9 and 10), only when the engine counted
++        if (st.ec_lookups) {
++            const size_t n = std::strlen(buf);
++            std::snprintf(buf + n, sizeof buf - n, " %llu %llu", st.ec_lookups - st.ec_misses, st.ec_lookups);
++        }
+         say(buf);
+     }
+ 
+@@ -892,6 +897,9 @@ struct Server {
+                          (st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms) / r, (double) (ru.ru_majflt - flt0) / r);
+             flt0 = ru.ru_majflt;
+         }
++        if (st.ec_lookups)   // ec_stat_patch
++            std::fprintf(stderr, "sfnx: expert cache %.1f%% hit: %llu looked up, %llu copied in at the plan, %llu copied ahead\n",
++                         100.0 * (double) (st.ec_lookups - st.ec_misses) / (double) st.ec_lookups, st.ec_lookups, st.ec_misses, st.ec_ahead);
+         // FNX_PREFETCH_PROBE: how well the next layer's router guesses its picks from this layer's rows, the run so far
+         if (const std::vector<unsigned long long> pc = e.probe_counts(); !pc.empty() && pc[3] > 0 && pc[0] > 0)
+             std::fprintf(stderr, "sfnx: prefetch probe: %llu layer-windows; a layer-window picked %.2f, guessed %.2f, both %.2f (%.1f%% guessed); in RAM %.2f, %.1f%% of them guessed, wasted %.2f\n",
+-- 
+2.53.0
+

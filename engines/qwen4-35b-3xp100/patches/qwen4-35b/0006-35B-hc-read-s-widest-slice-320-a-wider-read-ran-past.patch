@@ -1,0 +1,37 @@
+From bc66a72cebca98cb5207794baa61d827bef46f1d Mon Sep 17 00:00:00 2001
+From: andreimirica01 <andreimirica01@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 15:41:30 +0200
+Subject: [PATCH 6/6] 35B: hc read's widest slice 320 (a wider read ran past
+ the down weights' end)
+
+First run: greedy output matches llama.cpp for 17 tokens on a chat prompt, coherent
+after; ~98 tok/s with MTP (all experts in VRAM, FNX_ARENA=0 FNX_EXPERT_RAM_GIB=off,
+FNX_PF_ROWS=1024).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/hc.cuh | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/hc.cuh b/engine/src/hc.cuh
+index 0b8243a..ccfebb1 100644
+--- a/engine/src/hc.cuh
++++ b/engine/src/hc.cuh
+@@ -16,10 +16,12 @@ namespace {
+ 
+ // 56 equal rectangles, one per SM of a P100: H_NS slices (H_SL: the widest) x H_RG row groups; group 1 has the inject rows too, a warp of its own
+ // H_R0: group 0's rows; the 35B's 260 rows split 128 + 132, so the up step's 16 lanes x 32 columns fit a block (FNX_35B)
+-constexpr int H_SL = 384, H_NS = 28, H_SPS = H_NS / HC, H_R0 = FNX_35B ? 128 : 160;
++// H_SL: the widest slice, which every block reads: D / 32 units over 28 slices (Flash-Next 11-12 units, the 35B 9-10; a wider
++// read runs past the last slice's rows, the weights' end)
++constexpr int H_SL = FNX_35B ? 320 : 384, H_NS = 28, H_SPS = H_NS / HC, H_R0 = FNX_35B ? 128 : 160;
+ constexpr int H_ROWS = LR + HC, H_RG = 2;
+ constexpr int H_TPRD = 4, H_DT = ((H_ROWS - H_R0) * H_TPRD + 31) / 32 * 32, H_BLOCKS = H_NS * H_RG;
+-static_assert(H_NS % HC == 0 && H_SL <= H_DT && H_R0 * H_TPRD % 32 == 0, "slices inside a stream, a thread per column, the inject rows from a warp's start");
++static_assert((D / 32 + H_NS - 1) / H_NS * 32 <= H_SL && H_NS % HC == 0 && H_SL <= H_DT && H_R0 * H_TPRD % 32 == 0, "slices inside a stream, a thread per column, the inject rows from a warp's start");
+ // slice s starts at column unit s * 320 / 28 (a unit: q8's 32 columns), so every stream starts a slice and the slices have 11 or 12 units
+ __host__ __device__ __forceinline__ constexpr int hc_col0(int s) { return s * (D / 32) / H_NS * 32; }
+ // up: shares of 32 columns (mixed as q8_1 needs its blocks whole), walked over the grid, H_TPRU lanes per column; lane b < LR / 32 takes lo's 32-value block b
+-- 
+2.53.0
+

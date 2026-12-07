@@ -1,0 +1,165 @@
+--- scream-inkling2/engine-inkling2/serve/ink2_server.py	2026-11-23 22:27:27.779635463 +0200
++++ scream-inkling2-abl/engine-inkling2/serve/ink2_server.py	2026-11-28 21:59:08.705861076 +0200
+@@ -685,6 +685,11 @@
+         stream = bool(body.get("stream"))
+         req = {"stop": [EOS], "mtp": int(body.get("mtp", MTP)), "lookup": int(body.get("lookup", LOOKUP)), **img_req,
+                "ckpt": starts[-4096:]}
++        abl = body.get("abliterate", (body.get("chat_template_kwargs") or {}).get("abliterate"))
++        if abl is None and str(body.get("model", "")).endswith("-abl"):
++            abl = 1.0
++        if abl is not None:
++            req["abl"] = 1.0 if abl is True else 0.0 if abl is False else float(abl)
+         cid = "chatcmpl-" + uuid.uuid4().hex[:24]
+         created = int(t0)
+         if not LOCK.acquire(blocking=False):
+--- scream-inkling2/engine-inkling2/src/ink2_v1.cu	2026-11-23 22:27:27.784635341 +0200
++++ scream-inkling2-abl/engine-inkling2/src/ink2_v1.cu	2026-11-28 21:59:08.705165271 +0200
+@@ -91,7 +91,29 @@
+     unsigned seq = 1;
+ };
+ 
++// abl: refusal-direction ablation on the residual writes: y -= s[idx] * q * (q . y), one block a row of N
++__global__ void k_ablate(float* y, const float* q, const float* s, int idx) {
++    const float sc = s[idx];
++    if (sc == 0.0f) return;
++    float* r = y + (size_t) blockIdx.x * N;
++    __shared__ float red[32];
++    float d = 0.0f;
++    for (int i = threadIdx.x; i < N; i += blockDim.x) d += r[i] * q[i];
++    for (int o = 16; o; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
++    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = d;
++    __syncthreads();
++    if (threadIdx.x < 32) {
++        float v = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : 0.0f;
++        for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++        if (threadIdx.x == 0) red[0] = v;
++    }
++    __syncthreads();
++    d = red[0] * sc;
++    for (int i = threadIdx.x; i < N; i += blockDim.x) r[i] -= d * q[i];
++}
++
+ struct Card {
++    float *abl_q = nullptr, *abl_s = nullptr;   // abl: the direction (N) and the live strengths (NPHYS x 2: attn, experts)
+     PFB P;
+     DSW D;   // p6
+     int dev = 0, c = 0;
+@@ -730,6 +752,48 @@
+         go.fetch_add(1);
+         if (w1.joinable()) w1.join();
+     }
++    bool abl_on = false;            // abl: INK2_ABL names a file of N + 2 * NPHYS floats (q, then strengths [layer][attn, experts])
++    float abl_x = 0.0f, abl_def = 0.0f;
++    std::vector<float> abl_base;
++    void abl(Card& K, int p, int which, float* y, int rows) {
++        if (abl_on && rows > 0) k_ablate<<<(unsigned) rows, 256, 0, K.st>>>(y, K.abl_q, K.abl_s, p * 2 + which);
++    }
++    void abl_push(float x) {
++        std::vector<float> v(abl_base);
++        for (float& f : v) f *= x;
++        for (int c = 0; c < 2; ++c) {
++            CK(cudaSetDevice(cards[c].dev));
++            CK(cudaMemcpy(cards[c].abl_s, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
++        }
++        abl_x = x;
++    }
++    void abl_load() {
++        const char* path = getenv("INK2_ABL");
++        if (!path || !*path) return;
++        FILE* f = std::fopen(path, "rb");
++        if (!f) throw std::runtime_error(std::string("INK2_ABL: cannot read ") + path);
++        std::vector<float> q(N), sc(2 * NPHYS);
++        const size_t a = std::fread(q.data(), 4, N, f), b = std::fread(sc.data(), 4, sc.size(), f);
++        std::fclose(f);
++        if (a != (size_t) N || b != sc.size()) throw std::runtime_error("INK2_ABL: the file is not N + 2 * NPHYS floats");
++        abl_base = sc;
++        for (int c = 0; c < 2; ++c) {
++            CK(cudaSetDevice(cards[c].dev));
++            CK(cudaMalloc(&cards[c].abl_q, N * 4));
++            CK(cudaMalloc(&cards[c].abl_s, sc.size() * 4));
++            CK(cudaMemcpy(cards[c].abl_q, q.data(), N * 4, cudaMemcpyHostToDevice));
++        }
++        abl_def = getenv("INK2_ABL_X") ? (float) atof(getenv("INK2_ABL_X")) : 0.0f;
++        abl_push(abl_def);
++        abl_on = true;
++        for (int c = 0; c < 2; ++c) {   // graphs captured before this lack the ablation launches
++            CK(cudaSetDevice(cards[c].dev));
++            for (auto& kv : cards[c].graphs) CK(cudaGraphExecDestroy(kv.second));
++            cards[c].graphs.clear();
++        }
++        std::fprintf(stderr, "ink2: refusal ablation loaded from %s, default strength x%.2f\n", path, abl_def);
++    }
++
+     void both(std::function<void(int)> f) {   // f(0) here and f(1) on card 1's thread, at the same time
+         job = f;
+         const int d = done.load();
+@@ -1109,6 +1173,7 @@
+         if (T == 1 && !stare) gemv8_t1(K, L.wo, K.ao, segs({{N, K.ab}}));
+         else if (fzT) gemv8_t1T(K, L.wo, K.ao, QC, segs1(N, K.ab), T);   // p6c
+         else gemv8(K, L.wo, K.ao, QC, K.ab, N, T);
++        abl(K, p, 0, K.ab, T);
+         const int ip = slot < NPHYS ? slot : LS + (slot - NPHYS) % NCORE;
+         if (fz) {   // p4e: the exchange, the post-convolution and the residual (or the block push) in one block
+             const unsigned xi = K.xidx++;
+@@ -1196,6 +1261,7 @@
+             k_exp_rows<false><<<dim3(N / 8, nj), 256, FF_C * 4, K.st>>>(L.dn, (size_t) N * FF_C, L.dn_d, (size_t) N * (FF_C / 32), N, FF_C,
+                                                                      K.HH, FF_C, 1, nullptr, K.jobs, K.EY, N, perm);
+         }
++        abl(K, p, 1, K.EY, nj);
+         if (fz) {   // p4e: the experts' weighted sum, the exchange, the post-convolution and the residual in one block
+             const unsigned xi = K.xidx++;
+             const int par = xi & 1;
+@@ -1900,9 +1966,13 @@
+         attn_pf(K, L, slot, p0, C);
+         deq8(K, L.wo, P.Wo);
+         if (xsplit > 1) {   // p19d
+-            xch_pf2(K, P.ab, C, [&](int r0, int r1) { sgemm(K, P.Wo, N, QC, P.ao + (size_t) r0 * QC, QC, P.ab + (size_t) r0 * N, N, r1 - r0); });
++            xch_pf2(K, P.ab, C, [&](int r0, int r1) {
++                sgemm(K, P.Wo, N, QC, P.ao + (size_t) r0 * QC, QC, P.ab + (size_t) r0 * N, N, r1 - r0);
++                abl(K, p, 0, P.ab + (size_t) r0 * N, r1 - r0);
++            });
+         } else {
+             sgemm(K, P.Wo, N, QC, P.ao, QC, P.ab, N, C);
++            abl(K, p, 0, P.ab, C);
+             xch_pf(K, P.ab, CN);
+         }
+         conv_pf(K, P.ab, N, K.sa[slot], L.a_pconv, nullptr, 1, 1.0f / sqrtf(NCONV + 1.0f), P.A, C);
+@@ -1924,9 +1994,11 @@
+         k_route<<<C, NE, 0, K.st>>>(P.lg, L.probs_b, wscale, P.topi, P.topw);
+         experts_pf(K, L, C, xsplit <= 1);
+         if (xsplit > 1)   // p19d
+-            xch_pf2(K, P.MO, C, [&](int r0, int r1) { moe_comb(K, L, r0, r1); });
+-        else
++            xch_pf2(K, P.MO, C, [&](int r0, int r1) { moe_comb(K, L, r0, r1); abl(K, p, 1, P.MO + (size_t) r0 * N, r1 - r0); });
++        else {
++            abl(K, p, 1, P.MO, C);
+             xch_pf(K, P.MO, CN);
++        }
+         conv_pf(K, P.MO, N, K.sf[slot], L.f_pconv, nullptr, 1, 1.0f / sqrtf(NCONV + 1.0f), P.F2, C);
+         k_add<<<(unsigned) ((CN + 255) / 256), 256, 0, K.st>>>(P.cur, P.cur, P.F2, CN);
+         if (ds_on && ds_feat_slot(slot) >= 0) ds_feat(K, K.D.pfeat, P.cur, ds_feat_slot(slot), C);   // p6
+@@ -2728,6 +2800,16 @@
+                 e.reset();
+                 while (!e.parks.empty()) e.park_drop(e.parks.size() - 1);
+             }
++            if (e.abl_on) {
++                const size_t ka = req.find("\"abl\"");
++                const float x = ka == std::string::npos ? e.abl_def : (float) std::strtod(req.c_str() + req.find(':', ka) + 1, nullptr);
++                if (x != e.abl_x) {
++                    e.reset();
++                    while (!e.parks.empty()) e.park_drop(e.parks.size() - 1);
++                    e.abl_push(x);
++                    std::fprintf(stderr, "ink2: refusal ablation strength x%.2f (conversation cache dropped)\n", x);
++                }
++            }
+             g_lhall = json_int(req, "lhall", 0) != 0;
+             std::vector<int> hints;   // p21: where the prompt's messages start
+             for (long long x : json_ints(req, "ckpt")) hints.push_back((int) x);
+@@ -2784,6 +2866,7 @@
+     }
+     if (model.empty()) { std::fprintf(stderr, "usage: ink2_v1 --model M.gguf (--tokens zetoni.bin [--gen N] [--dump DIR] | --serve SOCK) [--ctx C]\n"); return 1; }
+     Engine e(model, ctx, mtp);
++    e.abl_load();
+     const int eos = (int) e.g.i("tokenizer.ggml.eos_token_id");
+     if (!sock.empty()) return serve(e, sock, eos);
+     FILE* f = std::fopen(tokens.c_str(), "rb");

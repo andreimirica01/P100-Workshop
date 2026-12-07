@@ -1,0 +1,1419 @@
+From f480cdb904e13681b686e5b906a5fbd37d3cf30e Mon Sep 17 00:00:00 2001
+From: andreimirica01 <andreimirica01@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 14:01:52 +0200
+Subject: [PATCH 4/6] Port Scream-P100 engine improvements (all opt-in, same
+ bits when off)
+
+From github.com/Megla123/Scream-P100:
+- FNX_DRAFT_STOP_ISO / FNX_DRAFT_TRACE (#13, Keoian): learned MTP chain stop
+  rule, tables for UD-Q4_K_XL, IQ3_S and Q4 in engine/data
+- 889f1c6: FNX_CLOCK_K (GCLOCK expert cache), FNX_QSA_STAGE (staged
+  selection kernel), FNX_NUMA_RING; the one hunk on our cache_plan's
+  end-of-plan mark merged by hand
+- b94ca42: FNX_PF_STAGE_USED (short staged reads copy only picked experts)
+
+Compiles for 3 cards (build/3-sync); not yet run.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/data/stop_iso_flash_next_iq3s.txt      |  14 +
+ engine/data/stop_iso_flash_next_q4.txt        |  14 +
+ .../data/stop_iso_flash_next_ud_q4_k_xl.txt   |  14 +
+ engine/src/engine.cu                          |   6 +
+ engine/src/engine_parts.hpp                   |   2 +
+ engine/src/kernels.cu                         |   8 +
+ engine/src/model.cpp                          |   3 +
+ engine/src/model.hpp                          |   3 +
+ engine/src/moe.cuh                            |  17 +-
+ engine/src/numa_ring.hpp                      | 110 +++++++
+ engine/src/p100_moe_rows.cuh                  |   2 +-
+ engine/src/pf_common.cuh                      |   2 +
+ engine/src/prefill.cu                         |  78 ++++-
+ engine/src/qsa.cuh                            |  70 +++++
+ engine/src/session.cpp                        | 109 ++++++-
+ engine/src/stop_iso.hpp                       | 236 +++++++++++++++
+ engine/tools/stop_iso_test.cpp                | 280 ++++++++++++++++++
+ 17 files changed, 950 insertions(+), 18 deletions(-)
+ create mode 100644 engine/data/stop_iso_flash_next_iq3s.txt
+ create mode 100644 engine/data/stop_iso_flash_next_q4.txt
+ create mode 100644 engine/data/stop_iso_flash_next_ud_q4_k_xl.txt
+ create mode 100644 engine/src/numa_ring.hpp
+ create mode 100644 engine/src/stop_iso.hpp
+ create mode 100644 engine/tools/stop_iso_test.cpp
+
+diff --git a/engine/data/stop_iso_flash_next_iq3s.txt b/engine/data/stop_iso_flash_next_iq3s.txt
+new file mode 100644
+index 0000000..0827f3d
+--- /dev/null
++++ b/engine/data/stop_iso_flash_next_iq3s.txt
+@@ -0,0 +1,14 @@
++stop_iso 1
++# Qwen3.8-Flash-Next, ISTA-DASLab GSQ-RCO IQ3_S, the 2-bit draft layer, the Slovenian draft vocabulary, K = 4 (profile/flash-next-iq3s-512k); written by tune.py --only draft on 2 x P100 (2026-11-25): full chains traced over tune/stop_iso_prompts.json at greedy, 1.0/0.95/20 and 0.7/0.8/20/1.5, theta at this machine's round costs (--cost auto)
++set thinking theta 0.425 temp 0.95 1.05   # best on dev; 10616 drafts
++x 0 0.02 0.05 0.1 0.15 0.2 0.25 0.3 0.35 0.4 0.45 0.5 0.55 0.6 0.65 0.7 0.75 0.8 0.85 0.9 0.95 0.98 0.995 1
++q 0.0000 0.1720 0.2576 0.2605 0.2805 0.3386 0.3619 0.3619 0.3945 0.3945 0.4158 0.4158 0.4158 0.4158 0.4158 0.4557 0.4990 0.5304 0.5847 0.5847 0.6599 0.6717 0.7414 0.9007
++p1 0.0000 0.0000 0.0000 0.0377 0.0733 0.0733 0.2025 0.2025 0.2187 0.2860 0.3604 0.3737 0.3897 0.3897 0.3897 0.4478 0.4945 0.5094 0.5531 0.5668 0.6393 0.6393 0.7414 0.9007
++set chat theta 0.375 temp 0.001 1e+09   # best on dev; 8884 drafts
++x 0 0.02 0.05 0.1 0.15 0.2 0.25 0.3 0.35 0.4 0.45 0.5 0.55 0.6 0.65 0.7 0.75 0.8 0.85 0.9 0.95 0.98 0.995 1
++q 0.0000 0.0306 0.0845 0.1193 0.1812 0.1812 0.1917 0.1917 0.2141 0.2141 0.2702 0.2702 0.2702 0.2702 0.2702 0.3345 0.3469 0.3583 0.3583 0.3583 0.3583 0.3583 0.5797 0.7855
++p1 0.0000 0.0000 0.0000 0.0000 0.0000 0.0274 0.0942 0.0942 0.1024 0.1092 0.1911 0.1938 0.2546 0.2555 0.2555 0.2920 0.3418 0.3418 0.3418 0.3418 0.3418 0.3418 0.5717 0.7855
++set greedy theta 0.5 temp 0 0   # best on dev; 11868 drafts
++x 0 0.02 0.05 0.1 0.15 0.2 0.25 0.3 0.35 0.4 0.45 0.5 0.55 0.6 0.65 0.7 0.75 0.8 0.85 0.9 0.95 0.98 0.995 1
++q 0.0000 0.0000 0.0000 0.0000 0.0513 0.0592 0.0974 0.1176 0.1644 0.2306 0.2306 0.2917 0.3352 0.3649 0.4338 0.4426 0.4640 0.5607 0.5607 0.6197 0.7108 0.8241 0.8845 0.9989
++p1 0.0000 0.0000 0.0000 0.0000 0.0513 0.0592 0.0974 0.1176 0.1644 0.2306 0.2306 0.2917 0.3352 0.3649 0.4338 0.4426 0.4640 0.5607 0.5607 0.6197 0.7108 0.8241 0.8845 0.9989
+diff --git a/engine/data/stop_iso_flash_next_q4.txt b/engine/data/stop_iso_flash_next_q4.txt
+new file mode 100644
+index 0000000..86f30dd
+--- /dev/null
++++ b/engine/data/stop_iso_flash_next_q4.txt
+@@ -0,0 +1,14 @@
++stop_iso 1
++# Qwen3.8-Flash-Next, bitlamas Q4_K_XL-IQ4NL, the q4_0 draft layer (megla-mtp-rt), K = 4, English vocabulary; fit by tune/stop_iso_fit.py on 6,968 traced MTP rounds (2 x P100, 2026-11-25: 12 English chat prompts + 12 HumanEval tasks + bench.py fresh/long, greedy / 0.7 / 1.0), theta at a round cost of 22.5 + 7.4 ms a row
++set think theta 0.45 temp 0.95 1.05   # best on dev; 7540 drafts
++x 0 0.02 0.05 0.1 0.15 0.2 0.25 0.3 0.35 0.4 0.45 0.5 0.55 0.6 0.65 0.7 0.75 0.8 0.85 0.9 0.95 0.98 0.995 1
++q 0.0000 0.1713 0.3468 0.3595 0.3702 0.3880 0.4103 0.4445 0.4445 0.4445 0.4445 0.4445 0.4445 0.5124 0.5124 0.5124 0.5124 0.5124 0.5774 0.6185 0.6205 0.6378 0.6378 0.9173
++p1 0.0791 0.0791 0.0791 0.0791 0.0791 0.0791 0.2650 0.2650 0.3021 0.3546 0.3704 0.4506 0.4506 0.4889 0.4953 0.4953 0.4953 0.4953 0.5528 0.5981 0.6097 0.6097 0.6097 0.9173
++set chat theta 0.525 temp 0.001 1e+09   # best on dev; 7492 drafts
++x 0 0.02 0.05 0.1 0.15 0.2 0.25 0.3 0.35 0.4 0.45 0.5 0.55 0.6 0.65 0.7 0.75 0.8 0.85 0.9 0.95 0.98 0.995 1
++q 0.0000 0.0537 0.1998 0.2201 0.2201 0.2918 0.3574 0.3605 0.3605 0.3605 0.3605 0.3676 0.4226 0.4226 0.4226 0.4414 0.4414 0.4414 0.4440 0.4440 0.4440 0.4440 0.8685 0.8685
++p1 0.0000 0.0000 0.0000 0.0000 0.0000 0.0000 0.0950 0.0950 0.1847 0.2649 0.2649 0.2649 0.3865 0.3865 0.4192 0.4251 0.4251 0.4251 0.4257 0.4257 0.4257 0.4257 0.8685 0.8685
++set greedy theta 0.375 temp 0 0   # best on dev; 12840 drafts
++x 0 0.02 0.05 0.1 0.15 0.2 0.25 0.3 0.35 0.4 0.45 0.5 0.55 0.6 0.65 0.7 0.75 0.8 0.85 0.9 0.95 0.98 0.995 1
++q 0.0000 0.0000 0.0000 0.0000 0.0396 0.0737 0.0822 0.1498 0.1498 0.1991 0.2035 0.3158 0.3697 0.3697 0.3697 0.4370 0.5131 0.5131 0.5131 0.5714 0.6695 0.7143 0.8542 0.9974
++p1 0.0000 0.0000 0.0000 0.0000 0.0396 0.0737 0.0822 0.1498 0.1498 0.1991 0.2035 0.3158 0.3697 0.3697 0.3697 0.4370 0.5131 0.5131 0.5131 0.5714 0.6695 0.7143 0.8542 0.9974
+diff --git a/engine/data/stop_iso_flash_next_ud_q4_k_xl.txt b/engine/data/stop_iso_flash_next_ud_q4_k_xl.txt
+new file mode 100644
+index 0000000..6783ee5
+--- /dev/null
++++ b/engine/data/stop_iso_flash_next_ud_q4_k_xl.txt
+@@ -0,0 +1,14 @@
++stop_iso 1
++# Qwen3.8-Flash-Next, Unsloth UD-Q4_K_XL, the q4_0 draft layer, the Slovenian draft vocabulary, K = 4 (profile/flash-next-q4_k_xl-512k, no CPU path); fit by tune/stop_iso_fit.py on 19,072 traced full-chain MTP rounds (2 x P100, 2026-11-25: tune/stop_iso_prompts.json at greedy, 1.0/0.95/20, 0.7/0.8/20/1.5 and three off-card settings), theta at this machine's round costs (--cost auto)
++set thinking theta 0.6 temp 0.95 1.05   # best on dev; 26720 drafts
++x 0 0.02 0.05 0.1 0.15 0.2 0.25 0.3 0.35 0.4 0.45 0.5 0.55 0.6 0.65 0.7 0.75 0.8 0.85 0.9 0.95 0.98 0.995 1
++q 0.0000 0.1453 0.2359 0.3136 0.3489 0.3489 0.3489 0.3819 0.4163 0.4381 0.4381 0.4657 0.4713 0.4713 0.4893 0.4893 0.5236 0.5258 0.5851 0.6056 0.6390 0.6390 0.7461 0.9074
++p1 0.0000 0.0000 0.0000 0.0000 0.0304 0.1401 0.1799 0.2239 0.2991 0.3172 0.3521 0.4354 0.4512 0.4526 0.4666 0.4725 0.4814 0.4973 0.5463 0.5957 0.6265 0.6265 0.7386 0.9074
++set chat theta 0.55 temp 0.001 1e+09   # best on dev; 36612 drafts
++x 0 0.02 0.05 0.1 0.15 0.2 0.25 0.3 0.35 0.4 0.45 0.5 0.55 0.6 0.65 0.7 0.75 0.8 0.85 0.9 0.95 0.98 0.995 1
++q 0.0000 0.1854 0.1906 0.2372 0.2453 0.2453 0.2794 0.2794 0.2794 0.3090 0.3090 0.3090 0.3449 0.3449 0.3608 0.3764 0.3862 0.3970 0.4264 0.4462 0.4790 0.5836 0.6084 0.8765
++p1 0.0690 0.0690 0.0690 0.0690 0.0690 0.0791 0.1104 0.1571 0.1571 0.2034 0.2357 0.2392 0.3278 0.3423 0.3453 0.3738 0.3739 0.3876 0.4181 0.4303 0.4776 0.5811 0.6059 0.8765
++set greedy theta 0.6 temp 0 0   # best on dev; 12956 drafts
++x 0 0.02 0.05 0.1 0.15 0.2 0.25 0.3 0.35 0.4 0.45 0.5 0.55 0.6 0.65 0.7 0.75 0.8 0.85 0.9 0.95 0.98 0.995 1
++q 0.0000 0.0000 0.0000 0.0233 0.0233 0.0756 0.0889 0.1310 0.2046 0.2606 0.2901 0.3720 0.3878 0.4060 0.4449 0.4461 0.5197 0.5846 0.5943 0.6342 0.7484 0.8145 0.8768 0.9969
++p1 0.0000 0.0000 0.0000 0.0233 0.0233 0.0756 0.0889 0.1310 0.2046 0.2606 0.2901 0.3720 0.3878 0.4060 0.4449 0.4461 0.5197 0.5846 0.5943 0.6342 0.7484 0.8145 0.8768 0.9969
+diff --git a/engine/src/engine.cu b/engine/src/engine.cu
+index c3ef864..bb46d90 100644
+--- a/engine/src/engine.cu
++++ b/engine/src/engine.cu
+@@ -200,6 +200,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+         const CardW& w = m.cards[c];
+         CardBuf* b = new CardBuf();
+         b->dev = w.dev;
++        ring_numa_for(w.dev, m.cards[(c + 1) % NCARD].dev);   // numa_ring_patch.py: this card's exchange buffers' node
+         ck(cudaSetDevice(w.dev), "cudaSetDevice");
+         // FNX_HOSTRING: no peer access is ever enabled; the cards exchange through host memory
+         // FNX_PRIO=1 (prio_patch.py): the card's own stream at its highest priority, so the router's and the experts' blocks take
+@@ -391,6 +392,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+         b->att_ring.err = b->ring.err;
+         cb_.push_back(b);
+     }
++    ring_numa_node() = -1;   // numa_ring_patch.py: where each card's exchange buffers landed
++    for (int c = 0; c < NCARD && ring_numa_mode() != 0; ++c)
++        std::fprintf(stderr, "fnx: FNX_NUMA_RING %d: card %d (node %d): exchange buffers on node %d (ring in), %d (ring ag), %d (attention)\n",
++                     ring_numa_mode(), c, dev_numa_node(cb_[(size_t) c]->dev), page_numa_node(cb_[(size_t) c]->ring.in),
++                     page_numa_node(cb_[(size_t) c]->ring.ag), page_numa_node(cb_[(size_t) c]->att_ring.in));
+     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
+     // here, named, instead of in the first window's ring; a slow one is said and the engine goes on
+     std::fprintf(stderr, "fnx: HOSTRING build: the cards exchange through page-locked host memory; peer access is never enabled, "
+diff --git a/engine/src/engine_parts.hpp b/engine/src/engine_parts.hpp
+index 8e7a6d2..67f29ac 100644
+--- a/engine/src/engine_parts.hpp
++++ b/engine/src/engine_parts.hpp
+@@ -22,6 +22,7 @@
+ #include "engine_impl.hpp"
+ #endif
+ #include "owned.hpp"
++#include "numa_ring.hpp"   // numa_ring_patch.py
+ 
+ namespace fnx {
+ 
+@@ -88,6 +89,7 @@ template <typename T> T* halloc(size_t n) {
+ // (the exchange buffers between the cards); released by ~Engine
+ template <typename T> T* hxalloc(size_t n) {
+     void* p = nullptr;
++    RingNumaScope numa;   // numa_ring_patch.py: FNX_NUMA_RING
+     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
+     if (e != cudaSuccess) {
+         cudaGetLastError();
+diff --git a/engine/src/kernels.cu b/engine/src/kernels.cu
+index ad268f1..13456b2 100644
+--- a/engine/src/kernels.cu
++++ b/engine/src/kernels.cu
+@@ -1429,6 +1429,14 @@ static bool qsa_score_tiles(const float* q, const __half* pl, const KvPages& g,
+                             cudaStream_t s) {
+     static const bool on = env_int("FNX_QSA_TILE", 0) != 0;
+     if (!on) return false;
++    // FNX_QSA_STAGE (qsa_stage_patch.py): up to 4 rows with the keys staged in shared memory (k_idx_score_s: the same scores bit for
++    // bit; 29 Nov at 262k T 2-4 0.125-0.147 -> 0.071-0.096 ms a layer), 5 rows and more on k_idx_score_a
++    static const bool stage = env_int("FNX_QSA_STAGE", 0) != 0;
++    if (stage && T <= 4) {
++        if (T <= 2) k_idx_score_s<2><<<512, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
++        else k_idx_score_s<4><<<512, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
++        return true;
++    }
+     int nb = 1;
+     while (nb < T) nb <<= 1;
+     while (nb < 256 && nb < T * ((max_pools + 255) / 256)) nb <<= 1;
+diff --git a/engine/src/model.cpp b/engine/src/model.cpp
+index 01b8b04..891d614 100644
+--- a/engine/src/model.cpp
++++ b/engine/src/model.cpp
+@@ -496,6 +496,9 @@ struct Up {
+         const std::vector<unsigned char> ref((size_t) ec.n_slots, 0);
+         ec.ref = put<unsigned char>(ref.data(), ref.size());
+         ec.hand = put<int>(ec.s0, sizeof ec.s0);   // each pool's hand at its first slot
++        ec.clock_k = (int) std::max<long long>(1, std::min<long long>(63, env_int("FNX_CLOCK_K", 1)));   // gclock_patch.py
++        if (ec.clock_k != 1 && c.dev == 0)
++            std::fprintf(stderr, "fnx: FNX_CLOCK_K %d: a slot counts its uses up to %d, the hand takes one off a pass\n", ec.clock_k, ec.clock_k);
+         const int none[2 * (EC_POOLS)] = {};
+         ec.lent = put<int>(none, sizeof none);
+         const int unfilled[3 * EC_POOLS] = {};
+diff --git a/engine/src/model.hpp b/engine/src/model.hpp
+index 1f5d848..8e9adec 100644
+--- a/engine/src/model.hpp
++++ b/engine/src/model.hpp
+@@ -110,6 +110,9 @@ struct ExpertCache {
+     int n_pools = 0;
+     int pool_of[NL] = {};                // each layer's pool
+     int s0[EC_POOLS] = {}, n[EC_POOLS] = {};   // a pool's slots: [s0, s0 + n) of the slot numbers
++    // FNX_CLOCK_K (gclock_patch.py): a slot's ref counts its uses up to this, the hand takes 1 off; 1 = CLOCK. 0x40: the slot
++    // of an expert of the layer being planned. Here it fills the padding before slot_bytes, so CardW keeps its size
++    int clock_k = 1;
+     size_t slot_bytes[EC_POOLS] = {}, dn_off[EC_POOLS] = {};
+     char* pool[EC_POOLS] = {};
+     const char** ep_gu = nullptr;        // [NL * NEXP]: where each expert's gate|up is now
+diff --git a/engine/src/moe.cuh b/engine/src/moe.cuh
+index 0115122..0da3529 100644
+--- a/engine/src/moe.cuh
++++ b/engine/src/moe.cuh
+@@ -60,7 +60,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
+     }
+     const int s0 = ec.s0[p] + lent, n = ec.n[p] - lent - ec.lent[EC_POOLS + p];   // lent[EC_POOLS + p]: the pool's last slots, the prompt path's (FNX_PF_LEND)
+     for (int j = lane; j < nj; j += 32)
+-        if (const int s = ec.slot_of[base + jobs[j].w]; s >= 0) ec.ref[s] = 2;
++        if (const int s = ec.slot_of[base + jobs[j].w]; s >= 0) ec.ref[s] = (unsigned char) (ec.ref[s] | 0x40);   // gclock_patch.py
+     __syncwarp();
+     int hand = ec.hand[p] - s0, k = 0;   // within the slots not lent
+     if (hand < 0 || hand >= n) hand = 0;
+@@ -84,7 +84,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
+             const unsigned free = __ballot_sync(0xffffffffu, r == 0);
+             const int take = min(__popc(free), m - k);
+             if (take == 0) {
+-                if (r == 1) ec.ref[idx] = 0;
++                if (r != 0 && r < 0x40) ec.ref[idx] = (unsigned char) (r - 1);   // gclock_patch.py: one off a count
+                 hand = (hand + 32) % n;
+                 __syncwarp();
+                 continue;
+@@ -93,7 +93,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
+             for (int q = 1; q < take; ++q) fb &= fb - 1u;
+             const int last = __ffs(fb) - 1;
+             const int rank = __popc(free & ((1u << lane) - 1u));
+-            if (lane < last && r == 1) ec.ref[idx] = 0;
++            if (lane < last) if (r != 0 && r < 0x40) ec.ref[idx] = (unsigned char) (r - 1);   // gclock_patch.py: one off a count
+             if ((free >> lane & 1u) && rank < take) {
+                 const int g = mlist[k + rank];
+                 if (const int o = ec.owner[idx]; o >= 0) {
+@@ -103,7 +103,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
+                 }
+                 ec.owner[idx] = g;
+                 ec.slot_of[g] = idx;
+-                ec.ref[idx] = 2;
++                ec.ref[idx] = 0x40;   // gclock_patch.py
+                 char* at = ec.pool[p] + (size_t) (idx - ec.s0[p]) * ec.slot_bytes[p];
+                 ec.ep_gu[g] = at;
+                 ec.ep_dn[g] = at + ec.dn_off[p];
+@@ -126,7 +126,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
+                     const unsigned char r = ec.ref[idx];
+                     const unsigned free = __ballot_sync(0xffffffffu, r == 0);
+                     const int f = free ? __ffs(free) - 1 : 32;
+-                    if (lane < f && r == 1) ec.ref[idx] = 0;
++                    if (lane < f) if (r != 0 && r < 0x40) ec.ref[idx] = (unsigned char) (r - 1);   // gclock_patch.py: one off a count
+                     if (free) victim = s0 + (hand + f) % n;
+                     hand = (hand + (free ? f + 1 : 32)) % n;
+                 }
+@@ -138,7 +138,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
+                     }
+                     ec.owner[victim] = g;
+                     ec.slot_of[g] = victim;
+-                    ec.ref[victim] = 2;
++                    ec.ref[victim] = 0x40;   // gclock_patch.py
+                     char* at = ec.pool[p] + (size_t) (victim - ec.s0[p]) * ec.slot_bytes[p];
+                     ec.ep_gu[g] = at;
+                     ec.ep_dn[g] = at + ec.dn_off[p];
+@@ -149,7 +149,10 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
+             }
+         }
+     }
+-    for (int j = lane; j < nj; j += 32) ec.ref[ec.slot_of[base + jobs[j].w]] = 1;
++    for (int j = lane; j < nj; j += 32) {
++        const int s = ec.slot_of[base + jobs[j].w];
++        ec.ref[s] = (unsigned char) min((ec.ref[s] & 0x3f) + 1, ec.clock_k);   // gclock_patch.py: a use counted, the mark off
++    }
+     if (lane == 0) {
+         ec.hand[p] = s0 + hand;
+         list[0] = k;
+diff --git a/engine/src/numa_ring.hpp b/engine/src/numa_ring.hpp
+new file mode 100644
+index 0000000..eb4b3be
+--- /dev/null
++++ b/engine/src/numa_ring.hpp
+@@ -0,0 +1,110 @@
++// numa_ring.hpp (numa_ring_patch.py, 29 Nov 2026): FNX_NUMA_RING, the NUMA node of the page-locked exchange buffers each card
++// owns (the decode ring's in and ag, the attention ring's in, the prompt path's hop slots, all-gather, attention blocks, flags).
++// Our server has a card on each socket (GPU0 on node 0, GPU1 on node 1). The pages landed on the node of whatever CPU the
++// allocating thread ran on (29 Nov: every buffer of both cards on node 1); Inkling 2's p41 measured the same thing on the same
++// machine, 3-4 % on reading. 0 (the default): as before; 1: each card's buffers on its own node; 2: on the next card's (the one
++// that writes its receive slots). The allocation runs on the node's CPUs with MPOL_PREFERRED (a full node falls back to the other),
++// both put back after it; a machine with one node gets the pages it got before. On our server 1 gave nothing measurable for
++// UD-Q4_K_XL (29-30 Nov: a read that rose with it rose as much without it, from the page cache), so it stays off
++#pragma once
++
++#include <sched.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include <cuda_runtime.h>
++
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <string>
++
++#include "card_check.hpp"
++
++namespace fnx {
++
++inline int ring_numa_mode() {
++    static const int m = [] {
++        const char* e = std::getenv("FNX_NUMA_RING");
++        return e ? std::atoi(e) : 0;
++    }();
++    return m;
++}
++
++// the node the exchange buffers allocated next on this thread go to; -1: wherever they land
++inline int& ring_numa_node() {
++    thread_local int n = -1;
++    return n;
++}
++
++// the NUMA node of a card's PCI slot, -1 when sysfs names none
++inline int dev_numa_node(int dev) {
++    char bus[32];
++    if (cudaDeviceGetPCIBusId(bus, sizeof bus, dev) != cudaSuccess) {
++        cudaGetLastError();
++        return -1;
++    }
++    int n = -1;
++    try {
++        std::ifstream f("/sys/bus/pci/devices/" + sysfs_bdf(bus) + "/numa_node");
++        if (!(f >> n)) n = -1;
++    } catch (const std::exception&) {
++        n = -1;
++    }
++    return n;
++}
++
++// before a card's buffers: the card on device dev, the next card of its ring on next_dev
++inline void ring_numa_for(int dev, int next_dev) {
++    const int m = ring_numa_mode();
++    ring_numa_node() = m == 1 ? dev_numa_node(dev) : m == 2 ? dev_numa_node(next_dev) : -1;
++}
++
++// a node's CPUs from /sys/devices/system/node/node<n>/cpulist ("0-3,8-11"); false when it cannot be read
++inline bool node_cpus(int node, cpu_set_t& set) {
++    std::ifstream f("/sys/devices/system/node/node" + std::to_string(node) + "/cpulist");
++    std::string s;
++    if (!(f >> s)) return false;
++    CPU_ZERO(&set);
++    int count = 0;
++    for (size_t i = 0; i < s.size();) {
++        size_t j = s.find(',', i);
++        if (j == std::string::npos) j = s.size();
++        const std::string part = s.substr(i, j - i);
++        int a = -1, b = -1;
++        if (std::sscanf(part.c_str(), "%d-%d", &a, &b) == 2 || (std::sscanf(part.c_str(), "%d", &a) == 1 && (b = a, true)))
++            for (int c = a; c >= 0 && c <= b && c < CPU_SETSIZE; ++c) CPU_SET(c, &set), ++count;
++        i = j + 1;
++    }
++    return count > 0;
++}
++
++// for one exchange buffer's allocation and zeroing: this thread on ring_numa_node()'s CPUs with MPOL_PREFERRED to it; nothing
++// when it is -1
++struct RingNumaScope {
++    bool pol = false, aff = false;
++    cpu_set_t old;
++    RingNumaScope() {
++        const int n = ring_numa_node();
++        if (n < 0 || n >= 64) return;
++        cpu_set_t want;
++        if (node_cpus(n, want) && sched_getaffinity(0, sizeof old, &old) == 0) aff = sched_setaffinity(0, sizeof want, &want) == 0;
++        const unsigned long mask = 1ul << n;
++        pol = syscall(SYS_set_mempolicy, 1 /* MPOL_PREFERRED */, &mask, 8 * sizeof mask) == 0;
++    }
++    ~RingNumaScope() {
++        if (pol) syscall(SYS_set_mempolicy, 0 /* MPOL_DEFAULT */, nullptr, 0);
++        if (aff) sched_setaffinity(0, sizeof old, &old);
++    }
++    RingNumaScope(const RingNumaScope&) = delete;
++    RingNumaScope& operator=(const RingNumaScope&) = delete;
++};
++
++// the NUMA node of the page at p (-1: unknown)
++inline int page_numa_node(const void* p) {
++    int node = -1;
++    if (!p || syscall(SYS_get_mempolicy, &node, nullptr, 0, p, 3 /* MPOL_F_NODE | MPOL_F_ADDR */) != 0) return -1;
++    return node;
++}
++
++}  // namespace fnx
+diff --git a/engine/src/p100_moe_rows.cuh b/engine/src/p100_moe_rows.cuh
+index 5bda8b0..7a9e49d 100644
+--- a/engine/src/p100_moe_rows.cuh
++++ b/engine/src/p100_moe_rows.cuh
+@@ -541,7 +541,7 @@ __device__ __forceinline__ void pf_plan(const int* __restrict__ guess, int T, in
+                 const unsigned char r = ec.ref[idx];
+                 const unsigned free = __ballot_sync(0xffffffffu, r == 0);
+                 const int f = free ? __ffs(free) - 1 : 32;
+-                if (lane < f && r == 1) ec.ref[idx] = 0;
++                if (lane < f) if (r != 0 && r < 0x40) ec.ref[idx] = (unsigned char) (r - 1);   // gclock_patch.py: one off a count
+                 if (free) victim = s0 + (hand + f) % n;
+                 hand = (hand + (free ? f + 1 : 32)) % n;
+             }
+diff --git a/engine/src/pf_common.cuh b/engine/src/pf_common.cuh
+index b180594..74c8897 100644
+--- a/engine/src/pf_common.cuh
++++ b/engine/src/pf_common.cuh
+@@ -16,6 +16,7 @@
+ 
+ #include "kernels.hpp"
+ #include "owned.hpp"
++#include "numa_ring.hpp"   // numa_ring_patch.py
+ #include "pf_ring_plan.hpp"
+ 
+ #ifndef FNX_ZERO_DEV
+@@ -81,6 +82,7 @@ template <typename T> T* palloc(size_t n) {
+ // buffers and flags), released by ~Engine
+ template <typename T> T* hpalloc(size_t n) {
+     void* p = nullptr;
++    RingNumaScope numa;   // numa_ring_patch.py: FNX_NUMA_RING
+     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
+     if (e != cudaSuccess) throw std::runtime_error("prefill: cudaHostAlloc of " + std::to_string(n * sizeof(T) >> 20) + " MiB: " + cudaGetErrorString(e));
+     std::memset(p, 0, n * sizeof(T));
+diff --git a/engine/src/prefill.cu b/engine/src/prefill.cu
+index 5885b8c..b18f29b 100644
+--- a/engine/src/prefill.cu
++++ b/engine/src/prefill.cu
+@@ -517,6 +517,16 @@ struct Engine::Pf {
+     };
+     std::vector<Copy> copies[NL];
+     size_t staged = 0, in_place = 0;  // the pass's expert bytes copied in, and left in RAM
++    // FNX_PF_STAGE_USED (fk1_patch.py): used_rows its bound (0: off); cnt_h (pinned) a layer's picks per expert as the router counted
++    // them; ucopy[l] each staged expert's two copies (its place in the stage as without it); used the pass's expert bytes copied in so
++    int used_rows = 0;
++    int* cnt_h = nullptr;
++    struct UCopy {
++        int e;
++        Copy gu, dn;
++    };
++    std::vector<UCopy> ucopy[NL];
++    size_t used = 0;
+     cudaStream_t cs = nullptr;
+     cudaEvent_t ev_ready[2], ev_done[2];   // stage[k] filled; its layer's experts done with
+ };
+@@ -964,6 +974,7 @@ void Engine::prefill_alloc() {
+         CardBuf& b = *cb_[c];
+         const CardW& w = m_.cards[c];
+         ckc(cudaSetDevice(b.dev), "set");
++        ring_numa_for(b.dev, cb_[(size_t) ((c + 1) % NCARD)]->dev);   // numa_ring_patch.py: this card's exchange buffers' node
+         size_t free0 = 0, tot0 = 0;
+         ckc(cudaMemGetInfo(&free0, &tot0), "mem info");
+         pf_card_bytes = 0;
+@@ -1197,6 +1208,19 @@ void Engine::prefill_alloc() {
+             if (stage_rows < 0 || stage_rows > INT32_MAX)
+                 throw std::runtime_error("FNX_PF_STAGE_ROWS: want tokens >= 0, got " + std::to_string(stage_rows));
+             p->stage_rows = (int) stage_rows;
++            // FNX_PF_STAGE_USED=rows (fk1_patch.py, default 0: off): a one-chunk pass of fewer rows copies in, after each layer's router,
++            // only the experts its rows picked
++            const long long used_rows = env_int("FNX_PF_STAGE_USED", 0);
++            if (used_rows < 0 || used_rows > INT32_MAX)
++                throw std::runtime_error("FNX_PF_STAGE_USED: want rows >= 0, got " + std::to_string(used_rows));
++            p->used_rows = std::getenv("FNX_LATENT") ? 0 : (int) used_rows;   // Edge0's latent layers take their passes as before
++            if (used_rows && !p->used_rows && c == 0) std::fprintf(stderr, "fnx: FNX_PF_STAGE_USED: off, not with the latent experts\n");
++            if (p->used_rows) {
++                ckc(cudaMallocHost(&p->cnt_h, NEXP * sizeof(int)), "pinned picks");
++                own_pinned(p->cnt_h);
++                if (c == 0)
++                    std::fprintf(stderr, "fnx: FNX_PF_STAGE_USED %d: one-chunk reads of fewer rows copy in only the experts they pick\n", p->used_rows);
++            }
+             p->ep_gu = (const char**) palloc<char*>((size_t) NL * NEXP);
+             p->ep_dn = (const char**) palloc<char*>((size_t) NL * NEXP);
+             ckc(cudaMallocHost(&p->ep_hgu, (size_t) NL * NEXP * sizeof(char*)), "pinned tables");
+@@ -1219,6 +1243,11 @@ void Engine::prefill_alloc() {
+         if (env_flag("FNX_PF_TIMING"))
+             std::fprintf(stderr, "prefill buffers on card %d: %zu MiB (%zu MiB free before)\n", c, pf_card_bytes >> 20, free0 >> 20);
+     }
++    ring_numa_node() = -1;   // numa_ring_patch.py: where each card's prompt-path exchange landed
++    for (int c = 0; c < NCARD && ring_numa_mode() != 0; ++c)
++        std::fprintf(stderr, "fnx: FNX_NUMA_RING %d: card %d (node %d): the prompt path's exchange on node %d (hop slot), %d (all-gather), "
++                     "%d (attention)\n", ring_numa_mode(), c, dev_numa_node(cb_[(size_t) c]->dev), page_numa_node(pf_[(size_t) c]->ring_ce.in[0][0]),
++                     page_numa_node(pf_[(size_t) c]->ring_ce.ag[0]), page_numa_node(pf_[(size_t) c]->arecv[0]));
+     for (int c = 0; c < NCARD; ++c)
+         for (int k = 0; k < NCARD; ++k) {
+             for (int s = 0; s < 2; ++s) {
+@@ -1521,6 +1550,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+         for (Pf* p : pf_) p->R = p->Rk[j], p->bo_f = p->bofk[j], p->inj_f = p->injfk[j], p->ctl = p->ctlk[j], p->bo_a = p->boak[j],
+                           p->inj_a = p->injak[j];
+     };
++    // FNX_PF_STAGE_USED (fk1_patch.py): a one-chunk pass of fewer rows copies in only the experts each layer's rows picked
++    const bool used_only = staging && nk == 1 && rows < pf_[0]->used_rows && !pf_[0]->rccl;
+     // with an ExpertCache: the pass's expert tables, each layer's experts not in a slot at stage[l & 1] (as many as
+     // fit, in expert order; the rest in place), the others in their slots
+     if (staging)
+@@ -1528,7 +1559,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+             const ExpertCache& ec = w.ec;
+             ckc(cudaMemcpyAsync(p.slot_h, ec.slot_of, (size_t) NL * NEXP * sizeof(int), cudaMemcpyDeviceToHost, b.st), "slots");
+             ckc(cudaStreamSynchronize(b.st), "slots");
+-            p.staged = p.in_place = 0;
++            p.staged = p.in_place = p.used = 0;
+             for (int l = 0; l < NL; ++l) {
+                 const size_t gs = w.L[(size_t) l].gu_e_stride, ds = w.L[(size_t) l].down_e_stride;
+                 int n_ram = 0;
+@@ -1538,6 +1569,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+                 char* dn_at = gu_at + (size_t) fit * gs;
+                 std::vector<Pf::Copy>& cp = p.copies[l];
+                 cp.clear();
++                p.ucopy[l].clear();
+                 auto add = [&](const char* src, char* dst, size_t n) {
+                     if (!cp.empty() && cp.back().src + cp.back().n == src && cp.back().dst + cp.back().n == dst) cp.back().n += n;
+                     else cp.push_back({src, dst, n});
+@@ -1558,6 +1590,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+                         p.ep_hgu[i] = gu_at + (size_t) k * gs, p.ep_hdn[i] = dn_at + (size_t) k * ds;
+                         add(w.ec_host_gu[i], gu_at + (size_t) k * gs, gs);
+                         add(w.ec_host_dn[i], dn_at + (size_t) k * ds, ds);
++                        if (used_only)
++                            p.ucopy[l].push_back({e, {w.ec_host_gu[i], gu_at + (size_t) k * gs, gs}, {w.ec_host_dn[i], dn_at + (size_t) k * ds, ds}});
+                         ++k;
+                         p.staged += gs + ds;
+                     } else {
+@@ -1577,6 +1611,24 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+             ckc(cudaEventRecord(p.ev_ready[l & 1], p.cs), "stage ready");
+         });
+     };
++    // FNX_PF_STAGE_USED (fk1_patch.py): on card p, once its stream s has layer l's picks per expert (p.cnt_h), the experts picked into
++    // their places in stage[l & 1] on cs (after the layer two before is done with it), as stage_in but only those; copies next to each
++    // other in RAM and in the stage go as one. s waits for them
++    auto stage_used = [&](Pf& p, cudaStream_t s, int l) {
++        ckc(cudaStreamSynchronize(s), "picks");
++        std::vector<Pf::Copy> gu, dn;
++        auto add = [](std::vector<Pf::Copy>& cp, const Pf::Copy& c) {
++            if (!cp.empty() && cp.back().src + cp.back().n == c.src && cp.back().dst + cp.back().n == c.dst) cp.back().n += c.n;
++            else cp.push_back(c);
++        };
++        for (const Pf::UCopy& u : p.ucopy[l])
++            if (p.cnt_h[u.e] > 0) add(gu, u.gu), add(dn, u.dn), p.used += u.gu.n + u.dn.n;
++        ckc(cudaStreamWaitEvent(p.cs, p.ev_done[l & 1], 0), "stage wait");
++        for (const std::vector<Pf::Copy>* cp : {&gu, &dn})
++            for (const Pf::Copy& c : *cp) ckc(cudaMemcpyAsync(c.dst, c.src, c.n, cudaMemcpyDefault, p.cs), "stage copy");
++        ckc(cudaEventRecord(p.ev_ready[l & 1], p.cs), "stage ready");
++        ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
++    };
+     for (int j = 0; j < nk; ++j) {
+         use(j);
+         each([&](int, CardBuf& b, const CardW&, Pf& p) {
+@@ -1586,7 +1638,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+             k_pf_streams<<<grid_for((size_t) C * D), 256, 0, b.st>>>(p.xf, p.R, C);
+         });
+     }
+-    if (staging) stage_in(0);
++    if (staging && !used_only) stage_in(0);
+     const auto t_up = std::chrono::steady_clock::now();
+     // FNX_PF_OVERLAP: a half's sum goes round the ring on ring_st once its output is ready (and the routed experts' addend,
+     // made here: the next chunk's experts reuse their buffers), while the pass's next chunk computes; `done` marks it
+@@ -1625,7 +1677,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+     }
+     if (sp_pass) {
+         for (int l = 0; l < NL; ++l) {
+-            if (staging && l + 1 < NL - 1) stage_in(l + 1);   // the last layer runs no experts
++            if (staging && !used_only && l + 1 < NL - 1) stage_in(l + 1);   // the last layer runs no experts
+             const bool spl = l >= PLE_LAYER;   // this layer's hc reads on the card's own rows, its sums a reduce-scatter
+             ring_rs = spl;
+             // ---- attention half: a chunk's hc read on its own rows, its mixed gathered (issued a chunk ahead of the half)
+@@ -1880,7 +1932,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+         each([&](int, CardBuf&, const CardW&, Pf& p) { p.mixed = p.mixk[0]; });
+     } else
+     for (int l = 0; l < NL; ++l) {
+-        if (staging && l + 1 < NL - 1) stage_in(l + 1);   // the last layer runs no experts
++        if (staging && !used_only && l + 1 < NL - 1) stage_in(l + 1);   // the last layer runs no experts
+         for (int j = 0; j < nk; ++j) {
+             use(j);
+             // ---- attention half: the last layer's FFN sum (pending in bo_f) first
+@@ -1987,8 +2039,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+                 });
+                 continue;
+             }
+-            // ---- FFN half
+-            const int lph_n = g_lat_split && m_.cards[0].L[l].lat_d.q ? 3 : 1;   // edge0_patch6.py: FNX_LAT_SPLIT's passes
++            // ---- FFN half (FNX_PF_STAGE_USED, fk1_patch.py: in two passes over the cards, pass 0 up to the job lists and the layer's picks
++            // per expert to the host, pass 1 the picked experts copied in (stage_used) and the rest)
++            const int lph_n = g_lat_split && m_.cards[0].L[l].lat_d.q ? 3 : used_only ? 2 : 1;   // edge0_patch6.py: FNX_LAT_SPLIT's passes
+             for (int lph = 0; lph < lph_n; ++lph) each([&](int, CardBuf& b, const CardW& w, Pf& p) {
+                 const LayerW& L = w.L[l];
+                 cudaStream_t s = b.st;
+@@ -1996,7 +2049,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+                 DW gu_e = L.gu_e, down_e = L.down_e;
+                 if (staging) {
+                     gu_e.ep = p.ep_gu + (size_t) l * NEXP, down_e.ep = p.ep_dn + (size_t) l * NEXP;
+-                    if (j == 0 && lph == 0) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
++                    if (j == 0 && lph == 0 && !used_only) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
+                 }
+                 if (lph == 0) {   // edge0_patch6.py: the router and the jobs in the first pass
+                     pf_prof_mark(b, PF_HC);
+@@ -2013,6 +2066,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+                     if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
+                     k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
+                     k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
++                    if (used_only) {   // fk1_patch.py: the layer's picks per expert to the host, the experts in pass 1
++                        ckc(cudaMemcpyAsync(p.cnt_h, p.cnt, NEXP * sizeof(int), cudaMemcpyDeviceToHost, s), "picks");
++                        return;
++                    }
++                    pf_prof_mark(b, PF_GU);
++                } else if (used_only) {
++                    stage_used(p, s, l);
+                     pf_prof_mark(b, PF_GU);
+                 }
+                 if (L.lat_d.q) {   // edge0_patch.py: Edge0's latent MoE (D, the experts on rows t * LAT_G + label, z, U)
+@@ -2150,7 +2210,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_main).count());
+         if (staging)
+             for (int c = 0; c < NCARD; ++c)
+-                std::fprintf(stderr, "; card %d experts %zu MiB copied in, %zu MiB read in place", c, pf_[c]->staged >> 20, pf_[c]->in_place >> 20);
++                std::fprintf(stderr, "; card %d experts %zu MiB copied in, %zu MiB read in place", c,
++                             (used_only ? pf_[c]->used : pf_[c]->staged) >> 20, pf_[c]->in_place >> 20);
++        if (used_only) std::fprintf(stderr, "; FNX_PF_STAGE_USED: only the picked ones (all %zu MiB a card)", pf_[0]->staged >> 20);
+         std::fprintf(stderr, "\n");
+     }
+ }
+diff --git a/engine/src/qsa.cuh b/engine/src/qsa.cuh
+index e41d5ca..4ab54a2 100644
+--- a/engine/src/qsa.cuh
++++ b/engine/src/qsa.cuh
+@@ -274,6 +274,76 @@ __global__ void __launch_bounds__(256) k_idx_score_a(const float* __restrict__ q
+     }
+ }
+ 
++// FNX_QSA_STAGE (qsa_stage.inc, 29 Nov 2026): a decode window's indexer scores with the visible blocks' keys staged in
++// shared memory. A block takes QS_K = 64 keys at a time (128 f16 each, 256 bytes), read once with whole 16-byte lanes (16 lanes a key)
++// for every row of the window. Its 8 warps are 4 heads x 2 groups of 32 keys: a warp runs one head's dot product for its 32 keys (a lane
++// a key) over the 128 dims in the order k_idx_score and idx_score_tile run it (dims in pairs, fmaf(qx, kx, fmaf(qy, ky, d)), the
++// query read by every lane at once), then the heads meet in shared memory and the first head's warps sum relu(d) * w in head order
++// as those kernels do. So every score is the same bits as theirs; a tile of up to RMAX rows a pass. Rows past RMAX in further passes.
++constexpr int QS_K = 64, QS_LD = QSA_DIM / 8 + 1;   // a staged key: 16 uint4 and one of padding (the lanes' keys 68 words apart)
++template <int RMAX>
++__global__ void __launch_bounds__(256) k_idx_score_s(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
++                                                     float* __restrict__ scores, int max_pools, const int* pos0p, int T) {
++    __shared__ uint4 sk[QS_K * QS_LD];
++    __shared__ float qs[RMAX * QSA_HEADS * QSA_DIM];
++    __shared__ float sd[RMAX * QSA_HEADS * QS_K];
++    const int pos0 = *pos0p;
++    const int tid = threadIdx.x, lane = tid & 31, wi = tid >> 5, h = wi & 3, key = (wi >> 2) * 32 + lane;
++    const float w = rsqrtf((float) QSA_DIM);
++    for (int t0 = 0; t0 < T; t0 += RMAX) {
++        const int rows = min(RMAX, T - t0), p0 = pos0 + t0;
++        const int nvm = (p0 + rows) / QSA_POOL;   // the tile's last row sees the most blocks
++        if (nvm <= QSA_TOP) continue;
++        __syncthreads();
++        for (int k = tid; k < RMAX * QSA_HEADS * QSA_DIM; k += blockDim.x)
++            qs[k] = k < rows * QSA_HEADS * QSA_DIM ? q[(size_t) t0 * QSA_HEADS * QSA_DIM + k] : 0.f;
++        for (int j0 = blockIdx.x * QS_K; j0 < nvm; j0 += gridDim.x * QS_K) {
++            __syncthreads();
++#pragma unroll
++            for (int m = 0; m < QS_K * (QSA_DIM / 8) / 256; ++m) {   // 4 uint4 a thread
++                const int i = tid + m * 256, kk = i >> 4, c = i & 15;
++                const uint4* kr = reinterpret_cast<const uint4*>(pooled + kvp_block(g, min(j0 + kk, nvm - 1)));
++                sk[kk * QS_LD + c] = kr[c];
++            }
++            __syncthreads();
++            float d[RMAX];
++#pragma unroll
++            for (int r = 0; r < RMAX; ++r) d[r] = 0.f;
++#pragma unroll 2
++            for (int c = 0; c < QSA_DIM / 8; ++c) {
++                const uint4 u = sk[key * QS_LD + c];
++                const __half2* h2 = reinterpret_cast<const __half2*>(&u);
++                float2 kv[4];
++#pragma unroll
++                for (int k = 0; k < 4; ++k) kv[k] = __half22float2(h2[k]);
++#pragma unroll
++                for (int k = 0; k < 4; ++k) {
++                    const int dim = c * 8 + 2 * k;
++#pragma unroll
++                    for (int r = 0; r < RMAX; ++r) {
++                        const float qx = qs[(r * QSA_HEADS + h) * QSA_DIM + dim], qy = qs[(r * QSA_HEADS + h) * QSA_DIM + dim + 1];
++                        d[r] = fmaf(qx, kv[k].x, fmaf(qy, kv[k].y, d[r]));
++                    }
++                }
++            }
++#pragma unroll
++            for (int r = 0; r < RMAX; ++r) sd[(r * QSA_HEADS + h) * QS_K + key] = d[r];
++            __syncthreads();
++            if (h == 0) {
++#pragma unroll
++                for (int r = 0; r < RMAX; ++r) {
++                    const int nv = (p0 + r + 1) / QSA_POOL;   // the row's own blocks, as k_idx_score's
++                    if (r >= rows || nv <= QSA_TOP || j0 + key >= nv) continue;
++                    float s = 0.f;
++#pragma unroll
++                    for (int hh = 0; hh < QSA_HEADS; ++hh) s += fmaxf(sd[(r * QSA_HEADS + hh) * QS_K + key], 0.f) * w;
++                    scores[(size_t) (t0 + r) * max_pools + j0 + key] = s;
++                }
++            }
++        }
++    }
++}
++
+ #if FNX_ARCH >= 70
+ // the same for a prompt's rows on the tensor cores: a block takes 16 rows (their 4 heads: 64 rows of q, in f16 high and
+ // low halves) against 64 blocks' keys (f16 already), f32 accumulation; each key is read once per 16 rows instead of once
+diff --git a/engine/src/session.cpp b/engine/src/session.cpp
+index aee7ed5..e0d24be 100644
+--- a/engine/src/session.cpp
++++ b/engine/src/session.cpp
+@@ -1,5 +1,6 @@
+ #include "session.hpp"
+ #include "env.hpp"
++#include "stop_iso.hpp"
+ #include "lookup_suffix.hpp"
+ 
+ #include <algorithm>
+@@ -492,17 +493,49 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+     int mtp_chains = 0;
+     const double min_p = cost_env("FNX_DRAFT_MIN_P", 0.0);
+     double last_p = 1.0;   // how sure the draft layer was of the last draft (FNX_DRAFT_MIN_P)
++    // FNX_DRAFT_TRACE=<file> (measuring, off by default; appends): per MTP round one line for a learned stop rule's fit
++    // (strata tools/spec_stop_iso_fit.py): "req temp n acc q.. p1.. a.. M rows verify_ms draft_ms p1raw.." with, per draft,
++    // the drawn token's q, the top probability of the distribution it was drawn from (p1), the target's acceptance of it given
++    // the drafts before it (a: min(1, p/q) when sampling, 1/0 against the row's argmax at temperature 0, for every verified
++    // row) and the draft layer's own top probability at temperature 1 (p1raw); per lookup round "#L req temp rows acc
++    // verify_ms draft_ms"; per request "#R req temp top_p top_k presence". The candidates are fetched for every draft then.
++    static std::FILE* const tr_file = [] {
++        const char* f = std::getenv("FNX_DRAFT_TRACE");
++        return f != nullptr && f[0] != '\0' ? std::fopen(f, "a") : nullptr;
++    }();
++    static long tr_req_n = 0;
++    // FNX_DRAFT_STOP_ISO=<tables file> (off by default; src/stop_iso.hpp, Keoian's LLAMA_SPEC_STOP_ISO): an MTP chain keeps
++    // draft d while prod_{i<d} iso_q(q_i) * iso_p1(p1_d) >= theta, the maps fit offline on an FNX_DRAFT_TRACE trace
++    // (tune/stop_iso_fit.py) for this model, draft layer and sampling; it replaces chain_len() and FNX_DRAFT_MIN_P for
++    // the requests whose sampling (temperature; top-p, top-k, presence where a set names them) a set of the file covers.
++    // The decision about draft d reads the top probability of step d's distribution and the drafts before d, never d
++    // itself, so the output keeps the model's distribution.
++    // FNX_DRAFT_STOP_ISO_THETA=<theta>: every set's threshold (sweeps).
++    static const stop_iso::Rule iso_rule = stop_iso::from_env("FNX_DRAFT_STOP_ISO", "session");
++    const stop_iso::Set* const iso_set = iso_rule.pick(s.temperature, s.top_p, (float) s.top_k, s.pen_present);
++    double dp_p1 = 0.0, dp_q = 0.0;   // the last draft's step: the top probability of its distribution, the drawn token's q
++    const long tr_req = tr_file ? ++tr_req_n : 0;
++    std::vector<double> tr_q, tr_p1, tr_raw;   // this round's drafts (d1 first)
++    if (tr_file) std::fprintf(tr_file, "#R\t%ld\t%g\t%g\t%d\t%g\n", tr_req, (double) s.temperature, (double) s.top_p, (int) s.top_k,
++                              (double) s.pen_present);
+     // one draft from the draft layer for the token after pen_seq (the penalty window before it)
+     auto draft_one = [&](int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0, const std::vector<int>& pen_seq,
+                          Dist& q) {
+         Engine::Penalties::Row pen;
+         if (pen_drafts) pen = penalty_row(pen_seq, s);
+-        int d = e_.draft(T, from_main, src_row, toks, pos0, pen_drafts ? &pen : nullptr, samp_drafts || min_p > 0.0);
++        int d = e_.draft(T, from_main, src_row, toks, pos0, pen_drafts ? &pen : nullptr,
++                         samp_drafts || min_p > 0.0 || tr_file != nullptr || iso_set != nullptr);
+         if (min_p > 0.0 && !e_.last_draft_cands.empty()) {
+             double sum = 0.0;
+             for (const auto& c : e_.last_draft_cands) sum += std::exp((double) c.first - (double) e_.last_draft_cands[0].first);
+             last_p = 1.0 / sum;
+         }
++        double tr_rawp = 0.0;
++        if ((tr_file || iso_set) && !e_.last_draft_cands.empty()) {
++            double sum = 0.0;
++            for (const auto& c : e_.last_draft_cands) sum += std::exp((double) c.first - (double) e_.last_draft_cands[0].first);
++            tr_rawp = 1.0 / sum;
++        }
+         st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
+         chain_draft_ms += e_.last_draft_ms;
+         q = Dist{};
+@@ -510,6 +543,20 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+             q = make_dist(e_.last_draft_cands, s);
+             d = draw(q, unif(rng));
+         }
++        if (tr_file || iso_set) {
++            double top = tr_rawp;
++            if (samp_drafts) {
++                top = 0.0;
++                for (const double v : q.p) top = std::max(top, v);
++            }
++            dp_p1 = top;
++            dp_q = samp_drafts ? q.prob(d) : tr_rawp;
++        }
++        if (tr_file) {
++            tr_q.push_back(dp_q);
++            tr_p1.push_back(dp_p1);
++            tr_raw.push_back(tr_rawp);
++        }
+         return d;
+     };
+     Finish fin = Finish::length;
+@@ -543,12 +590,14 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+             cost_sum[kd] = cost_sum[kd] * DECAY + ms_since(tv) + chain_draft_ms;
+             cost_n[kd] = cost_n[kd] * DECAY + 1.0;
+         }
++        const double tr_vms = ms_since(tv), tr_dms = chain_draft_ms;
+         chain_draft_ms = 0.0;
+         st.verify_ms += ms_since(tv);
+         st.verify_gpu_ms += e_.last_gpu_ms;
+         st.launch_ms += e_.last_launch_ms;
+         st.embed_ms += e_.last_embed_ms;
+         int n = 1;
++        std::vector<double> tr_a;
+         if (!sample) {
+             if (biased) {   // the greedy pick after the list: each row's best biased logit (verify()'s argmax is without it)
+                 Engine::Penalties pen;
+@@ -557,6 +606,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+                 for (size_t j = 0; j < rows.size(); ++j) o[j] = cand[j][0].second;
+             }
+             while (n < (int) rows.size() && rows[n] == o[n - 1]) ++n;
++            if (tr_file)
++                for (size_t j = 0; j + 1 < rows.size(); ++j) tr_a.push_back(rows[j + 1] == o[j] ? 1.0 : 0.0);
+         } else {
+             // speculative sampling: draft rows[j + 1], drawn from q_j (a fixed draft: q_j is all on it), stands with
+             // probability min(1, p_j / q_j); else row j's token is drawn from max(0, p_j - q_j) normalized, and the window
+@@ -571,6 +622,14 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+                 }
+             }
+             const auto cand = e_.top_tokens(T, pen);
++            if (tr_file)
++                for (int j = 0; j + 1 < T; ++j) {
++                    const Dist pj = make_dist(cand[(size_t) j], s);
++                    const int dr = rows[(size_t) j + 1];
++                    const Dist& qj = qs[(size_t) j];
++                    const double pd = pj.prob(dr), qd = qj.ids.empty() ? 1.0 : qj.prob(dr);
++                    tr_a.push_back(qd > 0.0 ? std::min(1.0, pd / qd) : 0.0);
++                }
+             for (n = 0; n < T; ++n) {
+                 Dist d = make_dist(cand[n], s);
+                 if (n + 1 < T) {
+@@ -604,6 +663,26 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+                 stood[(size_t) j] = stood[(size_t) j] * DECAY + (j < acc ? 1.0 : 0.0);
+             }
+         }
++        if (tr_file && !drafts.empty()) {
++            const int nd = (int) drafts.size(), acc = n - 1;
++            if (mtp_round && (int) tr_q.size() == nd && (int) tr_a.size() == nd) {
++                std::string ln = std::to_string(tr_req) + "\t" + std::to_string((double) s.temperature) + "\t" + std::to_string(nd) + "\t" +
++                                 std::to_string(acc);
++                char b[32];
++                for (const std::vector<double>* v : {&tr_q, &tr_p1, &tr_a}) {
++                    ln += "\t";
++                    for (int j = 0; j < nd; ++j) { std::snprintf(b, sizeof b, j ? ",%.5g" : "%.5g", (*v)[(size_t) j]); ln += b; }
++                }
++                std::snprintf(b, sizeof b, "\tM\t%d\t%.3f\t%.3f\t", nd + 1, tr_vms, tr_dms);
++                ln += b;
++                for (int j = 0; j < nd; ++j) { std::snprintf(b, sizeof b, j ? ",%.5g" : "%.5g", tr_raw[(size_t) j]); ln += b; }
++                std::fprintf(tr_file, "%s\n", ln.c_str());
++            } else {
++                std::fprintf(tr_file, "#L\t%ld\t%g\t%d\t%d\t%.3f\t%.3f\n", tr_req, (double) s.temperature, nd + 1, acc, tr_vms, tr_dms);
++            }
++        } else if (tr_file) {
++            std::fprintf(tr_file, "#L\t%ld\t%g\t1\t0\t%.3f\t%.3f\n", tr_req, (double) s.temperature, tr_vms, tr_dms);
++        }
+         // emit the accepted drafts' successors in order until a stop: the window keeps the rows before the last emitted
+         int used = 0;
+         bool done = false;
+@@ -633,7 +712,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+         std::vector<int> pen_seq;   // the penalty window before the next token: the context's last pen_last_n
+         if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
+         Dist q1;
++        tr_q.clear(), tr_p1.clear(), tr_raw.clear();
+         const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
++        const double d1_p1 = dp_p1, d1_q = dp_q;
+         mtp_round = false;
+         if (!speculate) {
+             drafts.clear(), qs.clear();
+@@ -652,8 +733,31 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+         // the MTP chain: each draft from the draft layer's own row for the one before
+         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
+         // chain cost prose ~0.9 ms a round)
+-        const int k = !adapt ? K_ : std::min(K_, chain_len() + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
+         mtp_round = true;
++        if (iso_set != nullptr) {   // FNX_DRAFT_STOP_ISO: up to K drafts while the estimated survival holds
++            stop_iso::Chain chain(iso_set);
++            drafts.clear(), qs.clear();
++            if (!chain.keep((float) d1_p1)) {   // not even d1: a window of the one row
++                if (tr_file) tr_q.clear(), tr_p1.clear(), tr_raw.clear();
++                continue;
++            }
++            chain.drew((float) d1_q);
++            drafts = {d1}, qs = {std::move(q1)};
++            for (int j = 1; j < K_; ++j) {
++                if (pen_drafts) pen_seq.push_back(drafts.back());
++                Dist q;
++                const int d = draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, pen_seq, q);
++                if (!chain.keep((float) dp_p1)) {   // step j's distribution decides; its token is not looked at
++                    if (tr_file) tr_q.pop_back(), tr_p1.pop_back(), tr_raw.pop_back();
++                    break;
++                }
++                chain.drew((float) dp_q);
++                drafts.push_back(d);
++                qs.push_back(std::move(q));
++            }
++            continue;
++        }
++        const int k = !adapt ? K_ : std::min(K_, chain_len() + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
+         drafts = {d1}, qs = {std::move(q1)};
+         for (int j = 1; j < k; ++j) {
+             if (min_p > 0.0 && last_p < min_p) break;
+@@ -663,6 +767,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+             qs.push_back(std::move(q));
+         }
+     }
++    if (tr_file) std::fflush(tr_file);
+     prompt_.clear();
+     timing_ = nullptr;
+     st.decode_ms = ms_since(t0);
+diff --git a/engine/src/stop_iso.hpp b/engine/src/stop_iso.hpp
+new file mode 100644
+index 0000000..d3dfb24
+--- /dev/null
++++ b/engine/src/stop_iso.hpp
+@@ -0,0 +1,236 @@
++// src/stop_iso.hpp - a LEARNED STOP RULE for the MTP draft chain (FNX_DRAFT_STOP_ISO=<tables file>; off by default).
++//
++// Port of Keoian's LLAMA_SPEC_STOP_ISO (dual-P100 Qwen3.8-27B llama.cpp branch, CHANGES section 22, 2026-10-24).
++// Draft d of a chain is kept while the estimated chance that the whole drafted prefix through d is accepted,
++//
++//     S(d) = prod_{i<d} iso_q(q_i) * iso_p1(p1_d),
++//
++// stays at or above theta; the first draft below it ends the chain (and is not verified).
++//   q_i    the drafter's probability of the token it drew at step i (its argmax's probability when it drafts the argmax)
++//   p1_d   the top probability of step d's distribution, known before step d's token is drawn
++//   iso_q, iso_p1   isotonic (non-decreasing) maps fit offline on traced verify rounds: the target's acceptance of a
++//          draft against q and against p1. The acceptance a tables file is fit on depends on the verify rule:
++//          min(1, p/q) under speculative sampling, p(d) under exact-match sampling, 1{d = argmax} at temperature 0.
++//
++// EXACT. The decision about draft d reads step d's distribution (p1_d) and the tokens drawn before d, never the token
++// drawn at d: the chain's length is a stopping time of the drafting process, which the speculative-sampling proof
++// allows, so the output keeps the target's distribution (per-token and block verification alike). A rule that tested
++// the drawn token's own q at its own step would bias the p/q rule; that is why q_d only enters from step d + 1
++// (Chain::keep() before Chain::drew()). Under exact-match verification any rule is exact; the order matters there only
++// for speed.
++//
++// The tables are per model, per draft layer and per sampling regime (the owner's 27B needed a second pair for thinking
++// requests), not per machine; theta is per machine (what a verify row costs). Header only, no engine types
++// (session.cpp reads FNX_DRAFT_STOP_ISO; tune/stop_iso_fit.py writes the file from an FNX_DRAFT_TRACE trace).
++//
++// Tables file (text, written by tune/stop_iso_fit.py; '#' starts a comment):
++//     stop_iso 1
++//     set <name> theta <theta> temp <lo> <hi> [top_p <lo> <hi>] [top_k <lo> <hi>] [presence <lo> <hi>]
++//                                                  a table pair for requests whose temperature (and, where given, top-p,
++//                                                  top-k with 0 = no cut, presence penalty) lie in those ranges
++//     x  <k values, increasing>                     the knots of both maps (2 <= k <= 64)
++//     q  <k values in [0, 1], non-decreasing>       iso_q at the knots
++//     p1 <k values in [0, 1], non-decreasing>       iso_p1 at the knots
++//     (more sets; the FIRST set whose ranges hold the request's sampling is used, none: the engine's own rule)
++// Between knots the maps are linear, outside them constant (the owner's spec_iso_lookup).
++#pragma once
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace fnx::stop_iso {
++
++/// A piecewise-linear map on knots x (increasing) with values y; constant outside [x.front(), x.back()].
++struct Map {
++    std::vector<float> x, y;
++    float operator()(float v) const {
++        if (x.empty()) return 0.0f;
++        if (!(v > x.front())) return y.front();   // (a NaN reads as the first knot)
++        for (size_t j = 1; j < x.size(); ++j)
++            if (v <= x[j]) {
++                const float t = (v - x[j - 1]) / (x[j] - x[j - 1]);
++                return y[j - 1] + t * (y[j] - y[j - 1]);
++            }
++        return y.back();
++    }
++};
++
++/// One table pair, its threshold and the request temperatures it serves.
++struct Set {
++    std::string name;
++    float theta = 0.0f;
++    float t_lo = 0.0f, t_hi = 0.0f;
++    float p_lo = -1e30f, p_hi = 1e30f, k_lo = -1e30f, k_hi = 1e30f, pr_lo = -1e30f, pr_hi = 1e30f;   // unset: any
++    Map q, p1;
++    bool serves(float temperature, float top_p = 1.0f, float top_k = 0.0f, float presence = 0.0f) const {
++        return temperature >= t_lo && temperature <= t_hi && top_p >= p_lo && top_p <= p_hi && top_k >= k_lo && top_k <= k_hi &&
++               presence >= pr_lo && presence <= pr_hi;
++    }
++};
++
++struct Rule {
++    std::vector<Set> sets;
++    std::string path;
++    bool on() const { return !sets.empty(); }
++    /// The set for a request's sampling (the first whose ranges hold it); nullptr: the engine's own rule.
++    const Set* pick(float temperature, float top_p = 1.0f, float top_k = 0.0f, float presence = 0.0f) const {
++        for (const Set& s : sets)
++            if (s.theta > 0.0f && s.serves(temperature, top_p, top_k, presence)) return &s;
++        return nullptr;
++    }
++    /// Every set's theta replaced (a sweep: <switch>_THETA); theta <= 0 leaves them.
++    void set_theta(float theta) {
++        if (theta > 0.0f)
++            for (Set& s : sets) s.theta = theta;
++    }
++    /// "chat theta 0.125 temp 0.001..1e+09, think theta 0.15 temp 0.95..1.05" for the engine's start line.
++    std::string describe() const {
++        std::string out;
++        char b[160];
++        for (const Set& s : sets) {
++            std::snprintf(b, sizeof b, "%s%s theta %.3g temp %.3g..%.3g", out.empty() ? "" : ", ", s.name.c_str(),
++                          (double) s.theta, (double) s.t_lo, (double) s.t_hi);
++            out += b;
++            const struct { const char* k; float lo, hi; } extra[] = {{"top_p", s.p_lo, s.p_hi}, {"top_k", s.k_lo, s.k_hi}, {"presence", s.pr_lo, s.pr_hi}};
++            for (const auto& e : extra)
++                if (e.lo > -1e29f || e.hi < 1e29f) {
++                    std::snprintf(b, sizeof b, " %s %.3g..%.3g", e.k, (double) e.lo, (double) e.hi);
++                    out += b;
++                }
++            std::snprintf(b, sizeof b, " (%zu knots)", s.q.x.size());
++            out += b;
++        }
++        return out;
++    }
++};
++
++/// One chain's state. keep() decides about the draft just computed from its distribution's top probability; drew()
++/// then takes the drawn token's own probability into the survival for the drafts after it.
++class Chain {
++public:
++    Chain() = default;
++    explicit Chain(const Set* set) : set_(set) {}
++    bool on() const { return set_ != nullptr; }
++    /// Step d's distribution is known (top probability p1): verify the token drawn from it?  Reads only the drafts
++    /// before d.  Off (no set): always true.
++    bool keep(float p1) const { return set_ == nullptr || !(s_ * set_->p1(p1) < set_->theta); }
++    /// The token drawn at step d, kept, had probability q under the drafter's distribution.
++    void drew(float q) {
++        if (set_ != nullptr) s_ *= set_->q(q);
++    }
++    float survival() const { return s_; }
++
++private:
++    const Set* set_ = nullptr;
++    float s_ = 1.0f;   // float, as the owner's s_iso: the same ties
++
++};
++
++namespace detail {
++inline bool read_values(std::istringstream& ls, std::vector<float>& v) {
++    v.clear();
++    double d;
++    while (ls >> d) v.push_back((float) d);
++    return !v.empty();
++}
++}  // namespace detail
++
++/// Read a tables file; false with `err` set if it is missing or malformed (nothing half-read is kept).
++inline bool load(const std::string& path, Rule& out, std::string& err) {
++    out = Rule{};
++    std::FILE* f = std::fopen(path.c_str(), "r");
++    if (f == nullptr) { err = "stop_iso: cannot open " + path; return false; }
++    std::string text;
++    char buf[4096];
++    size_t n;
++    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
++    std::fclose(f);
++    Rule r;
++    r.path = path;
++    std::istringstream in(text);
++    std::string line;
++    int lineno = 0;
++    bool header = false;
++    auto fail = [&](const std::string& why) {
++        err = "stop_iso: " + path + ":" + std::to_string(lineno) + ": " + why;
++        return false;
++    };
++    while (std::getline(in, line)) {
++        ++lineno;
++        if (const size_t h = line.find('#'); h != std::string::npos) line.resize(h);
++        std::istringstream ls(line);
++        std::string key;
++        if (!(ls >> key)) continue;
++        if (!header) {
++            int version = 0;
++            if (key != "stop_iso" || !(ls >> version) || version != 1) return fail("not a 'stop_iso 1' tables file");
++            header = true;
++            continue;
++        }
++        if (key == "set") {
++            Set s;
++            std::string k1, k2;
++            if (!(ls >> s.name >> k1 >> s.theta >> k2 >> s.t_lo >> s.t_hi) || k1 != "theta" || k2 != "temp")
++                return fail("expected 'set <name> theta <theta> temp <lo> <hi>'");
++            if (!std::isfinite(s.theta) || s.theta < 0.0f || s.theta > 1.0f || !(s.t_lo <= s.t_hi))
++                return fail("theta must be in [0, 1] and lo <= hi");
++            std::string k;
++            while (ls >> k) {
++                float lo, hi;
++                if (!(ls >> lo >> hi) || !(lo <= hi)) return fail("'" + k + "' needs <lo> <hi> with lo <= hi");
++                if (k == "top_p") s.p_lo = lo, s.p_hi = hi;
++                else if (k == "top_k") s.k_lo = lo, s.k_hi = hi;
++                else if (k == "presence") s.pr_lo = lo, s.pr_hi = hi;
++                else return fail("unknown range '" + k + "' (top_p, top_k, presence)");
++            }
++            r.sets.push_back(std::move(s));
++            continue;
++        }
++        if (r.sets.empty()) return fail("'" + key + "' before any 'set'");
++        Set& s = r.sets.back();
++        std::vector<float>* dst = key == "x" ? &s.q.x : key == "q" ? &s.q.y : key == "p1" ? &s.p1.y : nullptr;
++        if (dst == nullptr) return fail("unknown key '" + key + "'");
++        if (!dst->empty()) return fail("'" + key + "' given twice in set " + s.name);
++        if (!detail::read_values(ls, *dst)) return fail("'" + key + "' has no values");
++    }
++    if (!header) { lineno = 0; return fail("empty file"); }
++    if (r.sets.empty()) { lineno = 0; return fail("no 'set'"); }
++    for (Set& s : r.sets) {
++        s.p1.x = s.q.x;
++        const size_t k = s.q.x.size();
++        if (k < 2 || k > 64) return fail("set " + s.name + ": 2 to 64 knots");
++        if (s.q.y.size() != k || s.p1.y.size() != k) return fail("set " + s.name + ": x, q and p1 must have the same length");
++        for (size_t j = 0; j < k; ++j) {
++            if (j > 0 && !(s.q.x[j] > s.q.x[j - 1])) return fail("set " + s.name + ": x must increase");
++            for (const float v : {s.q.y[j], s.p1.y[j]})
++                if (!(v >= 0.0f && v <= 1.0f)) return fail("set " + s.name + ": values must be in [0, 1]");
++            if (j > 0 && (s.q.y[j] < s.q.y[j - 1] || s.p1.y[j] < s.p1.y[j - 1]))
++                return fail("set " + s.name + ": q and p1 must not decrease (isotonic)");
++        }
++    }
++    out = std::move(r);
++    return true;
++}
++
++/// The engines' switch: `<prefix>` names the tables file, `<prefix>_THETA` overrides every set's theta (sweeps).
++/// Unset or empty: off.  A file that does not load is reported and leaves the rule off (the engine's own rule runs).
++inline Rule from_env(const char* prefix, const char* who) {
++    Rule r;
++    const char* p = std::getenv(prefix);
++    if (p == nullptr || p[0] == '\0') return r;
++    std::string err;
++    if (!load(p, r, err)) {
++        std::fprintf(stderr, "%s: %s=%s: %s; the learned stop rule stays off\n", who, prefix, p, err.c_str());
++        return Rule{};
++    }
++    const std::string th = std::string(prefix) + "_THETA";
++    if (const char* t = std::getenv(th.c_str()); t != nullptr && t[0] != '\0') r.set_theta((float) std::atof(t));
++    std::fprintf(stderr, "%s: %s: the MTP chain stops on the learned survival rule (%s)\n", who, p, r.describe().c_str());
++    return r;
++}
++
++}  // namespace fnx::stop_iso
+diff --git a/engine/tools/stop_iso_test.cpp b/engine/tools/stop_iso_test.cpp
+new file mode 100644
+index 0000000..e8e969a
+--- /dev/null
++++ b/engine/tools/stop_iso_test.cpp
+@@ -0,0 +1,280 @@
++// tools/stop_iso_test.cpp - the learned MTP stop rule (src/stop_iso.hpp, FNX_DRAFT_STOP_ISO), against the rule it ports.
++//   1. Map: bit for bit the owner's spec_iso_lookup (llama.cpp common/speculative.cpp) on the owner's 27B chat tables;
++//   2. Chain: the owner's per-step decision (stop when s * iso_p1(p1_d) < theta, then s *= iso_q(q_d)) on random chains;
++//   3. the tables file: a round trip, pick() by temperature, and the malformed files it refuses;
++//   4. EXACT: speculative sampling (accept min(1, p/q), else the residual max(0, p - q), a bonus token after a full
++//      window) with the rule keeps the target's distribution of the first three tokens (Monte Carlo, a Markov target and
++//      drafter); a rule that tests the drawn token's own q at its own step does not (the test can see a bias).
++#include "stop_iso.hpp"
++
++#include <array>
++#include <cmath>
++#include <cstdio>
++#include <random>
++#include <string>
++#include <vector>
++
++using namespace fnx;
++
++namespace {
++int g_fail = 0;
++void check(bool ok, const char* what) {
++    std::printf("  %-86s %s\n", what, ok ? "ok" : "FAIL");
++    if (!ok) ++g_fail;
++}
++
++// ---- the owner's code (Keoian/dual-p100-qwen-3-8-27b, common/speculative.cpp, c44158c77), verbatim but for names
++const float own_x[24] = {0.000f, 0.020f, 0.050f, 0.100f, 0.150f, 0.200f, 0.250f, 0.300f, 0.350f, 0.400f, 0.450f, 0.500f,
++                         0.550f, 0.600f, 0.650f, 0.700f, 0.750f, 0.800f, 0.850f, 0.900f, 0.950f, 0.980f, 0.995f, 1.000f};
++const float own_q[24] = {0.000f, 0.115f, 0.147f, 0.231f, 0.250f, 0.267f, 0.299f, 0.299f, 0.299f, 0.321f, 0.350f, 0.389f,
++                         0.402f, 0.419f, 0.419f, 0.419f, 0.437f, 0.503f, 0.530f, 0.570f, 0.603f, 0.734f, 0.821f, 0.994f};
++const float own_p1[24] = {0.000f, 0.000f, 0.000f, 0.000f, 0.100f, 0.156f, 0.156f, 0.200f, 0.200f, 0.209f, 0.248f, 0.325f,
++                          0.328f, 0.369f, 0.369f, 0.369f, 0.399f, 0.431f, 0.502f, 0.522f, 0.573f, 0.708f, 0.812f, 0.994f};
++float own_lookup(const float* tab, const float x) {
++    if (x <= own_x[0]) return tab[0];
++    for (int j = 1; j < 24; ++j) {
++        if (x <= own_x[j]) {
++            const float t = (x - own_x[j - 1]) / (own_x[j] - own_x[j - 1]);
++            return tab[j - 1] + t * (tab[j] - tab[j - 1]);
++        }
++    }
++    return tab[23];
++}
++// the owner's chain: drafts kept of a chain with step distributions' top probabilities p1[] and drawn q[]
++int own_chain(const std::vector<float>& p1, const std::vector<float>& q, float theta) {
++    float s = 1.0f;
++    for (size_t d = 0; d < p1.size(); ++d) {
++        if (s * own_lookup(own_p1, p1[d]) < theta) return (int) d;
++        s *= own_lookup(own_q, q[d]);
++    }
++    return (int) p1.size();
++}
++
++stop_iso::Set owner_set(float theta) {
++    stop_iso::Set s;
++    s.name = "chat27b";
++    s.theta = theta;
++    s.t_lo = 0.001f;
++    s.t_hi = 1e9f;
++    s.q.x.assign(own_x, own_x + 24);
++    s.q.y.assign(own_q, own_q + 24);
++    s.p1.x = s.q.x;
++    s.p1.y.assign(own_p1, own_p1 + 24);
++    return s;
++}
++
++bool write_file(const std::string& path, const std::string& text) {
++    std::FILE* f = std::fopen(path.c_str(), "w");
++    if (f == nullptr) return false;
++    std::fputs(text.c_str(), f);
++    std::fclose(f);
++    return true;
++}
++
++// ---- 4: a Markov target P[prev][tok] and drafter Q[prev][tok] over V tokens; three tokens from token 0
++constexpr int V = 3;
++using Row = std::array<double, V>;
++const std::array<Row, V> P = {{{0.50, 0.30, 0.20}, {0.10, 0.60, 0.30}, {0.40, 0.40, 0.20}}};
++const std::array<Row, V> Q = {{{0.80, 0.15, 0.05}, {0.20, 0.35, 0.45}, {0.34, 0.33, 0.33}}};
++
++int draw(const Row& r, double u) {
++    double c = 0.0;
++    for (int i = 0; i < V; ++i) {
++        c += r[i];
++        if (u < c) return i;
++    }
++    return V - 1;
++}
++
++// One sequence of 3 output tokens by speculative sampling with chains of up to K drafts; `cheat`: keep a draft by its
++// own drawn q (s * iso_q(q_d) >= theta), the biased rule the port must not be.
++int sample3(std::mt19937_64& rng, const stop_iso::Set& set, int K, bool cheat) {
++    std::uniform_real_distribution<double> U(0.0, 1.0);
++    int out[3], n_out = 0, last = 0;
++    while (n_out < 3) {
++        // the chain
++        stop_iso::Chain ch(&set);
++        std::vector<int> drafts;
++        int prev = last;
++        for (int j = 0; j < K; ++j) {
++            const Row& q = Q[prev];
++            const double p1 = std::max(q[0], std::max(q[1], q[2]));
++            if (!cheat && !ch.keep((float) p1)) break;
++            const int d = draw(q, U(rng));
++            if (cheat && ch.survival() * set.q((float) q[d]) < set.theta) break;
++            ch.drew((float) q[d]);
++            drafts.push_back(d);
++            prev = d;
++        }
++        // the verify, row by row
++        int ctx = last;
++        bool ended = false;
++        for (size_t j = 0; j < drafts.size() && n_out < 3; ++j) {
++            const int d = drafts[j];
++            const Row& p = P[ctx];
++            const Row& q = Q[ctx];
++            if (U(rng) * q[d] < p[d]) {
++                out[n_out++] = d;
++                ctx = d;
++                continue;
++            }
++            Row r{};
++            double sum = 0.0;
++            for (int i = 0; i < V; ++i) sum += (r[i] = std::max(0.0, p[i] - q[i]));
++            for (double& v : r) v /= sum;
++            const int t = draw(r, U(rng));
++            out[n_out++] = t;
++            ctx = t;
++            ended = true;
++            break;
++        }
++        if (!ended && n_out < 3) {   // every draft stood: one more from the last row
++            const int t = draw(P[ctx], U(rng));
++            out[n_out++] = t;
++            ctx = t;
++        }
++        last = ctx;
++    }
++    return out[0] * V * V + out[1] * V + out[2];
++}
++
++// the largest |empirical - exact| over the V^3 sequences
++double max_gap(const stop_iso::Set& set, int K, bool cheat, int n, uint64_t seed) {
++    std::mt19937_64 rng(seed);
++    std::vector<double> c(V * V * V, 0.0);
++    for (int i = 0; i < n; ++i) c[(size_t) sample3(rng, set, K, cheat)] += 1.0;
++    double gap = 0.0;
++    for (int a = 0; a < V; ++a)
++        for (int b = 0; b < V; ++b)
++            for (int d = 0; d < V; ++d) {
++                const double exact = P[0][a] * P[a][b] * P[b][d];
++                gap = std::max(gap, std::fabs(c[(size_t) (a * V * V + b * V + d)] / n - exact));
++            }
++    return gap;
++}
++}  // namespace
++
++int main() {
++    std::printf("stop_iso_test\n");
++    // 1. the map
++    {
++        const stop_iso::Set s = owner_set(0.125f);
++        bool same = true;
++        for (int i = -20; i <= 1020; ++i) {
++            const float x = (float) i / 1000.0f;
++            const float a = s.q(x), b = own_lookup(own_q, x), c = s.p1(x), d = own_lookup(own_p1, x);
++            same = same && a == b && c == d;   // bit for bit: the same float operations
++        }
++        check(same, "Map = the owner's spec_iso_lookup, bit for bit, at 1,041 points in [-0.02, 1.02]");
++        check(s.q(std::nanf("")) == own_q[0], "a NaN probability reads as the first knot");
++    }
++    // 2. the chain
++    {
++        std::mt19937_64 rng(7);
++        std::uniform_real_distribution<float> U(0.0f, 1.0f);
++        bool same = true;
++        int stops[6] = {};
++        for (int t = 0; t < 20000; ++t) {
++            const float theta = (t % 4 == 0) ? 0.125f : (t % 4 == 1) ? 0.05f : (t % 4 == 2) ? 0.3f : 0.6f;
++            const stop_iso::Set s = owner_set(theta);
++            std::vector<float> p1(5), q(5);
++            for (int d = 0; d < 5; ++d) {
++                p1[d] = U(rng);
++                q[d] = (t & 1) ? p1[d] : p1[d] * U(rng);   // argmax drafts (q = p1) and sampled ones (q <= p1)
++            }
++            stop_iso::Chain ch(&s);
++            int kept = 0;
++            for (int d = 0; d < 5; ++d) {
++                if (!ch.keep(p1[d])) break;
++                ch.drew(q[d]);
++                ++kept;
++            }
++            same = same && kept == own_chain(p1, q, theta);
++            ++stops[kept];
++        }
++        check(same, "Chain = the owner's per-step decision on 20,000 random chains (4 thetas)");
++        check(stops[0] > 0 && stops[1] > 0 && stops[2] > 0 && stops[5] > 0, "  (the chains stop at every depth, so the test sees them)");
++        stop_iso::Chain off;
++        check(!off.on() && off.keep(0.0f), "no set: keep() always true");
++    }
++    // 3. the file
++    {
++        const std::string path = "stop_iso_test.tables";
++        const std::string ok_text =
++            "stop_iso 1   # a test file\n"
++            "set think theta 0.15 temp 0.95 1.05\n"
++            "x 0 0.5 1\nq 0.1 0.4 0.9\np1 0.2 0.5 0.95\n"
++            "\n# chat: every other positive temperature\n"
++            "set chat theta 0.125 temp 0.001 1e9\n"
++            "x 0 0.25 0.75 1\nq 0 0.2 0.6 1\np1 0 0.1 0.5 1\n";
++        stop_iso::Rule r;
++        std::string err;
++        const bool loaded = write_file(path, ok_text) && stop_iso::load(path, r, err);
++        check(loaded && r.sets.size() == 2, "a two-set file loads");
++        if (loaded) {
++            const stop_iso::Set* a = r.pick(1.0f);
++            const stop_iso::Set* b = r.pick(0.7f);
++            check(a != nullptr && a->name == "think" && b != nullptr && b->name == "chat",
++                  "pick(): the first set whose window holds the temperature (1.0 -> think, 0.7 -> chat)");
++            check(r.pick(0.0f) == nullptr && r.pick(-1.0f) == nullptr, "pick(): greedy (0) and outside every window -> none");
++            check(std::fabs(r.sets[1].q(0.5f) - 0.4f) < 1e-6f && r.sets[1].p1(2.0f) == 1.0f, "the loaded maps interpolate and clamp");
++            const std::string keyed =
++                "stop_iso 1\nset instruct theta 0.5 temp 0.6 0.8 top_p 0.7 0.9 presence 1 2\nx 0 1\nq 0 1\np1 0 1\n"
++                "set chat theta 0.4 temp 0.001 1e9\nx 0 1\nq 0 1\np1 0 1\n";
++            stop_iso::Rule rk;
++            const bool kl = write_file(path, keyed) && stop_iso::load(path, rk, err);
++            const stop_iso::Set* k1 = kl ? rk.pick(0.7f, 0.8f, 20.0f, 1.5f) : nullptr;
++            const stop_iso::Set* k2 = kl ? rk.pick(0.7f, 0.95f, 20.0f, 1.5f) : nullptr;
++            const stop_iso::Set* k3 = kl ? rk.pick(0.7f, 0.8f, 20.0f, 0.0f) : nullptr;
++            check(k1 && k1->name == "instruct" && k2 && k2->name == "chat" && k3 && k3->name == "chat",
++                  "top_p / presence ranges: 0.7-0.8-1.5 -> instruct; top-p 0.95 or presence 0 -> chat");
++            r.set_theta(0.4f);
++            check(r.sets[0].theta == 0.4f && r.sets[1].theta == 0.4f, "set_theta() overrides every set");
++        }
++        const char* bad[] = {
++            "",                                                                    // empty
++            "stop_iso 2\nset a theta 0.1 temp 0 1\nx 0 1\nq 0 1\np1 0 1\n",       // version
++            "stop_iso 1\nx 0 1\n",                                                // before a set
++            "stop_iso 1\nset a theta 0.1 temp 0 1\nx 0 1\nq 0 1\n",               // no p1
++            "stop_iso 1\nset a theta 0.1 temp 0 1\nx 0 1\nq 0.5 0.4\np1 0 1\n",   // q decreases
++            "stop_iso 1\nset a theta 0.1 temp 0 1\nx 0 0\nq 0 1\np1 0 1\n",       // x does not increase
++            "stop_iso 1\nset a theta 0.1 temp 0 1\nx 0 1\nq 0 1.5\np1 0 1\n",     // above 1
++            "stop_iso 1\nset a theta 0.1 temp 0 1\nx 0 0.5 1\nq 0 1\np1 0 1\n",   // lengths
++            "stop_iso 1\nset a theta 2 temp 0 1\nx 0 1\nq 0 1\np1 0 1\n",         // theta
++            "stop_iso 1\nset a theta 0.1 temp 0 1\nx 0 1\nq 0 1\np1 0 1\nz 1\n",  // unknown key
++            "stop_iso 1\nset a theta 0.1 temp 0 1 top_q 0 1\nx 0 1\nq 0 1\np1 0 1\n",  // unknown range
++            "stop_iso 1\nset a theta 0.1 temp 0 1 top_p 0.9 0.1\nx 0 1\nq 0 1\np1 0 1\n",  // lo > hi
++        };
++        int refused = 0;
++        for (const char* t : bad) {
++            stop_iso::Rule rb;
++            std::string e2;
++            if (write_file(path, t) && !stop_iso::load(path, rb, e2) && !rb.on() && !e2.empty()) ++refused;
++        }
++        check(refused == (int) (sizeof bad / sizeof bad[0]), "twelve malformed files are refused, each with a reason");
++        stop_iso::Rule rm;
++        check(!stop_iso::load("/nonexistent/stop_iso.tables", rm, err), "a missing file is refused");
++        std::remove(path.c_str());
++    }
++    // 4. exactness
++    {
++        stop_iso::Set s;
++        s.name = "mc";
++        s.theta = 0.3f;
++        s.t_lo = 0.0f;
++        s.t_hi = 2.0f;
++        s.q.x = {0.0f, 1.0f};
++        s.q.y = {0.0f, 1.0f};   // iso_q(q) = q: the chain stops after a run of unlikely drafts
++        s.p1.x = s.q.x;
++        s.p1.y = {0.0f, 1.0f};
++        const int n = 400000;
++        const double g_rule = max_gap(s, 3, false, n, 11), g_cheat = max_gap(s, 3, true, n, 11);
++        char b[160];
++        std::snprintf(b, sizeof b, "the rule keeps the target's law of 3 tokens (max gap %.4f over 27, %d runs)", g_rule, n);
++        check(g_rule < 0.004, b);
++        std::snprintf(b, sizeof b, "a rule reading the drawn token's own q is biased (max gap %.4f)", g_cheat);
++        check(g_cheat > 0.012, b);
++    }
++    std::printf("stop_iso_test: %s\n", g_fail ? "FAILED" : "all passed");
++    return g_fail ? 1 : 0;
++}
+-- 
+2.53.0
+

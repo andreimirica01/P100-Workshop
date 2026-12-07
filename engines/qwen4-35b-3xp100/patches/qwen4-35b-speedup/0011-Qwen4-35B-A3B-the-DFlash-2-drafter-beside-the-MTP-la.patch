@@ -1,0 +1,2200 @@
+From 1483bfc418206a2b17f6cce0d1918979c81639eb Mon Sep 17 00:00:00 2001
+From: Mechageo <65092962+Keoian@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:09:13 -0700
+Subject: [PATCH 11/12] Qwen4-35B-A3B: the DFlash 2 drafter beside the MTP
+ layer (FNX_DFLASH2, off by default) (#28)
+
+Keoian's FNX_DFLASH2=<gguf>: RadixArk's DFlash2 drafter for Qwen4-35B-A3B (Q8_0, 0.43 GB) on both cards, reading the token mixer's mixed input of layers 20, 24, 28, 32, 36; the model checks every draft, so the answers do not change. Off by default; the Flash-Next build does not change. Code +12 to +18 % on their 2 x P100 at 150 W, a story -2 %.
+
+(cherry picked from commit d7411d7fff6f81a71e881beb6b840a25a0eaba80)
+---
+ engine-q35/d2_policy.py     |  283 ++++++++++
+ engine-q35/d2_ref.py        |  160 ++++++
+ engine/CMakeLists.txt       |    2 +
+ engine/src/dflash2.cu       | 1001 +++++++++++++++++++++++++++++++++++
+ engine/src/dflash2.hpp      |  127 +++++
+ engine/src/engine.cu        |    9 +
+ engine/src/engine.hpp       |   28 +
+ engine/src/engine_common.cu |   13 +
+ engine/src/prefill.cu       |   98 ++++
+ engine/src/session.cpp      |  207 +++++++-
+ engine/tools/sfnx.cpp       |   13 +
+ 11 files changed, 1940 insertions(+), 1 deletion(-)
+ create mode 100644 engine-q35/d2_policy.py
+ create mode 100644 engine-q35/d2_ref.py
+ create mode 100644 engine/src/dflash2.cu
+ create mode 100644 engine/src/dflash2.hpp
+
+diff --git a/engine-q35/d2_policy.py b/engine-q35/d2_policy.py
+new file mode 100644
+index 0000000..92fd80a
+--- /dev/null
++++ b/engine-q35/d2_policy.py
+@@ -0,0 +1,283 @@
++#!/usr/bin/env python3
++"""d2_policy.py LOG [LOG..]: what each drafting policy would write per second on the text of an FNX_DFLASH2_LOG run (every position
++has the draft layer's chain, the block's own walk and its walk from the draft layer's first draft; the text is the model's greedy
++answer, the same under any policy). A policy is replayed over the answer: its drafts at a position, how many are the answer's next
++tokens, the window's and the drafters' cost by the model below (fitted on measured rounds: 2 x P100 at 150 W, the 4-bit profile),
++then on from where the window ended. Not a measurement of the engine: a way to choose rules before measuring them."""
++import sys
++from collections import defaultdict
++
++import os
++
++LOOKUP_N, LOOKUP_MIN, LK, K = 3, 3, 15, 4
++# the costs in ms: a window of T rows is A + R * T up to T0 rows and R2 a row after; a draft-layer call; a block.
++# D2_COST="A,R,T0,R2,MTP,BLK" for another profile (the default: the 4-bit profile on 2 x P100 at 150 W)
++W_A, W_R, W_T0, W_R2, MTP_MS, BLK_MS = (float(v) for v in os.environ.get("D2_COST", "7.1,3.16,6.5,3.53,0.9,3.75").split(","))
++
++
++def window_ms(T):   # rows in the window (the anchor's and the drafts')
++    return W_A + W_R * T if T <= W_T0 else W_A + W_R * W_T0 + W_R2 * (T - W_T0)
++
++
++def load(paths):
++    reqs = []
++    for path in paths:
++        cur = None
++        for line in open(path):
++            if line.startswith("#P"):
++                cur = {"prompt": [int(t) for t in line.split()[1:]], "rows": {}, "seq": None, "order": []}
++                reqs.append(cur)
++            elif line.startswith("#E"):
++                cur["end"] = int(line.split()[1])
++            elif cur is not None and "|" in line:
++                parts = [x.strip() for x in line.split("|")]
++                pos, anchor = (int(v) for v in parts[0].split())
++                row = {"x": anchor}
++                for part in parts[1:]:
++                    f = part.split()
++                    row[f[0]] = [(int(a.split(":")[0]), float(a.split(":")[1])) for a in f[1:]]
++                cur["rows"][pos] = row
++                cur["order"].append(pos)
++    out = []
++    for r in reqs:
++        if len(r["order"]) < 8:
++            continue
++        p0 = r["order"][0]
++        # the text: position p holds the anchor logged at p; the prompt's last token is position len(prompt) - 1
++        seq = list(r["prompt"])
++        base = p0 - (len(seq) - 1) if seq else 0   # positions before the prompt (a kept chat) are not in the log
++        text = {}
++        for p in r["order"]:
++            text[p] = r["rows"][p]["x"]
++        r["text"], r["p0"], r["p1"] = text, p0, r["order"][-1]
++        r["ctx0"] = seq[:-1] if seq else []
++        out.append(r)
++    return out
++
++
++def lookup(ctx, d1, want_at=False):
++    n = len(ctx)
++    none = ([], -1) if want_at else []
++    if n <= LOOKUP_N:
++        return none
++    n0 = n - LOOKUP_N
++    tail = ctx[n0:]
++    for s in range(n0 - 1, -1, -1):
++        if ctx[s] == tail[0] and ctx[s:s + LOOKUP_N] == tail:
++            if s + LOOKUP_N < n and (d1 < 0 or ctx[s + LOOKUP_N] == d1):
++                m = LOOKUP_N
++                while m < LK and (m - LOOKUP_N) < s and ctx[s - 1 - (m - LOOKUP_N)] == ctx[n0 - 1 - (m - LOOKUP_N)]:
++                    m += 1
++                k = min(LK, max(LOOKUP_MIN, m))
++                run = ctx[s + LOOKUP_N:min(n, s + LOOKUP_N + k)]
++                return (run, s) if want_at else run
++            break
++    return none
++
++
++def splice(ctx, d):
++    """the engine's FNX_DFLASH2_SPLICE: a lookup run that the block's drafts are on goes on after them"""
++    if len(d) < 2:
++        return d
++    c2 = list(ctx)
++    for j in range(1, min(len(d), 5)):
++        c2.append(d[j - 1])
++        run, at = lookup(c2, d[j], True)
++        if not run:
++            continue
++        r0, rest = at + LOOKUP_N, len(d) - j
++        if r0 + rest >= len(c2) or c2[r0:r0 + rest] != d[j:]:
++            continue
++        out = list(d)
++        for k in range(rest, rest + len(run)):
++            if r0 + k >= len(c2) or len(out) >= 15:
++                break
++            out.append(c2[r0 + k])
++        return out
++    return d
++
++
++def replay(r, policy, state=None):
++    """-> tokens, ms, counters"""
++    text, p, end = r["text"], r["p0"], r["p1"]
++    ctx = r["ctx0"] + [text[p]]
++    tok = ms = 0.0
++    cnt = defaultdict(int)
++    st = {} if state is None else state
++    while p < end:
++        row = r["rows"][p]
++        drafts, cost, kind = policy(row, ctx, st)
++        acc = 0
++        while acc < len(drafts) and p + 1 + acc <= end and drafts[acc] == text.get(p + 1 + acc):
++            acc += 1
++        used = acc + 1
++        if p + used > end:
++            used = end - p
++        tok += used
++        ms += window_ms(1 + len(drafts)) + cost
++        cnt[kind] += 1
++        st["last"] = (kind, len(drafts), acc)
++        st["lk"] = st.get("lk", 0.0) * 0.9 + (used if kind == "lookup" else 0)
++        st["tot"] = st.get("tot", 0.0) * 0.9 + used
++        if kind == "chain":
++            chain_note(st, acc)
++        for i in range(1, used + 1):
++            ctx.append(text[p + i])
++        p += used
++    return tok, ms, cnt
++
++
++def chain_drafts(row, st, min_p=0.7):
++    """the engine's chain: its length by the planner (Session::generate's chain_len: per position how often a draft that got there
++    stood, decayed 0.97, the length with the most tokens expected per ms; every 4th chain one longer), cut where a draft's share
++    is under FNX_DRAFT_MIN_P"""
++    m = row.get("m", [])
++    pl = st.setdefault("planner", {"tried": [1.0] * 16, "stood": [0.7] * 16, "chains": 0})
++    best, best_rate, expect, reach = K, -1.0, 1.0, 1.0
++    for k in range(1, K + 1):
++        reach *= pl["stood"][k - 1] / pl["tried"][k - 1]
++        expect += reach
++        rate = expect / (window_ms(1 + k) + MTP_MS * k)
++        if rate > best_rate:
++            best_rate, best = rate, k
++    pl["chains"] += 1
++    k = min(K, best + (0 if pl["chains"] % 4 else 1))
++    d = []
++    for j, (t, sh) in enumerate(m[:k]):
++        if j > 0 and m[j - 1][1] < min_p:
++            break
++        d.append(t)
++    st["chain_n"] = len(d)
++    return d
++
++
++def chain_note(st, acc):   # after a chain round: the planner's counts
++    pl, n = st.get("planner"), st.get("chain_n", 0)
++    if not pl:
++        return
++    for j in range(min(n, acc + 1)):
++        pl["tried"][j] = pl["tried"][j] * 0.97 + 1.0
++        pl["stood"][j] = pl["stood"][j] * 0.97 + (1.0 if j < acc else 0.0)
++
++
++def block_drafts(row, qmin, pmin, surer=True):
++    m, a, b = row.get("m", []), row.get("a", []), row.get("b", [])
++    if not a:
++        return []
++    use_b = surer and m and b and m[0][1] >= a[0][1]
++    w = b if use_b else a
++    d, prod = [], 1.0
++    for j, (t, sh) in enumerate(w):
++        s = m[0][1] if (use_b and j == 0) else sh
++        prod *= s
++        if s < qmin or prod < pmin:
++            break
++        d.append(t)
++    return d
++
++
++def pol_chain(row, ctx, st):
++    m = row.get("m", [])
++    if m:
++        lk = lookup(ctx, m[0][0])
++        if lk:
++            return lk, MTP_MS, "lookup"
++    d = chain_drafts(row, st)
++    return d, MTP_MS * max(1, len(d)), "chain"
++
++
++def make_rule(p1=0.9, qmin=0.5, pmin=0.45, surer=True, sure=0.0, after_lookup=0, learner=None, do_splice=False, copy=9.0):
++    def pol(row, ctx, st):
++        m = row.get("m", [])
++        if m:
++            lk = lookup(ctx, m[0][0])
++            if lk:
++                st["since"] = 0
++                return lk, MTP_MS, "lookup"
++        sf = st.get("sf", 0.4) * 0.9 + (0.1 if m and m[0][1] >= p1 else 0.0)
++        st["sf"] = sf
++        since = st.get("since", 99)
++        st["since"] = since + 1
++        copying = st.get("tot", 0.0) > 0 and st.get("lk", 0.0) / st["tot"] >= copy
++        ok = m and m[0][1] >= p1 and sf >= sure and since >= after_lookup and row.get("a") and not copying
++        if ok and learner is not None:
++            ok = learner(st)
++        if ok:
++            d = block_drafts(row, qmin, pmin, surer)
++            st["blk"] = st.get("blk", []) + [len(d)]
++            if not d:
++                d = [m[0][0]]
++            elif do_splice:
++                d = splice(ctx, d)
++            return d, MTP_MS + BLK_MS, "block"
++        d = chain_drafts(row, st)
++        return d, MTP_MS * max(1, len(d)), "chain"
++    return pol
++
++
++def keep_learner(thresh=2.5, every=12):
++    """the block while its recent rounds kept at least thresh drafts on average (decayed), a trial every `every` sure rounds otherwise"""
++    def f(st):
++        st["n_sure"] = st.get("n_sure", 0) + 1
++        b = st.get("blk", [])
++        if len(b) < 2:
++            return True
++        ema = b[0]
++        for v in b[1:]:
++            ema = ema * 0.8 + v * 0.2
++        return ema >= thresh or st["n_sure"] % every == 0
++    return f
++
++
++def pol_oracle(row, ctx, st):   # per position the better of the chain and the block, knowing what stands (an upper bound for choosing)
++    return None
++
++
++if __name__ == "__main__":
++    reqs = load(sys.argv[1:])
++    # the log this was written for (zzz's six questions, bench.py's 12 fresh prompts, its two edits three times each) by group;
++    # any other log by request
++    groups = [("Python", [0]), ("Rust", [1]), ("prose", [2]), ("think", [3]), ("9k", [4]), ("16k", [5]), ("fresh", list(range(6, 18))), ("edit py", [18]), ("edit md", [21])]
++    if len(reqs) != 24:
++        groups = [(f"r{i}", [i]) for i in range(len(reqs))]
++    def show(name, pol):
++        res = [replay(r, pol) for r in reqs]
++        cells = []
++        for n, idx in groups:
++            if idx:
++                cells.append(1000 * sum(res[i][0] for i in idx) / sum(res[i][1] for i in idx))
++        six = sum(cells[:6]) / max(1, min(6, len(cells)))
++        blk = sum(res[i][2].get("block", 0) for i in range(len(reqs)))
++        print(f"{name:44s} " + " ".join(f"{v:7.1f}" for v in cells) + f"  six {six:5.1f}  blocks {blk}")
++        return six, cells
++    print(f"{len(reqs)} requests, {sum(r['p1'] - r['p0'] for r in reqs)} tokens; tok/s by the cost model")
++    print(f"{'policy':44s} " + " ".join(f"{n:>7s}" for n, _ in groups))
++    base, bcells = show("the chain (as served)", pol_chain)
++    show("block, share >= 0.9", make_rule(0.9))
++    show("  + splice", make_rule(0.9, do_splice=True))
++    show("  + splice, kept >= 2.5", make_rule(0.9, do_splice=True, learner=keep_learner(2.5)))
++    show("  + splice, kept >= 2.5, copy 0.5", make_rule(0.9, do_splice=True, learner=keep_learner(2.5), copy=0.5))
++    show("  + kept >= 2.5, copy 0.5 (no splice)", make_rule(0.9, learner=keep_learner(2.5), copy=0.5))
++    show("  + splice, kept >= 2.5, copy 0.3", make_rule(0.9, do_splice=True, learner=keep_learner(2.5), copy=0.3))
++    show("  + splice, kept >= 2.5, after lookup 2", make_rule(0.9, do_splice=True, learner=keep_learner(2.5), after_lookup=2))
++    show("share >= 0.95, splice, kept >= 2.5, copy 0.5", make_rule(0.95, do_splice=True, learner=keep_learner(2.5), copy=0.5))
++    show("share >= 0.99, splice, kept >= 2.5, copy 0.5", make_rule(0.99, do_splice=True, learner=keep_learner(2.5), copy=0.5))
++    show("share >= 0.8, splice, kept >= 2.5, copy 0.5", make_rule(0.8, do_splice=True, learner=keep_learner(2.5), copy=0.5))
++    # the settings: the mean of the groups' gains over the chain, none of them losing more than half a percent
++    best = []
++    for p1 in (0.8, 0.9, 0.95, 0.99):
++        for q in (0.4, 0.5, 0.6):
++            for pm in (0.35, 0.45, 0.55):
++                for th in (2.0, 2.5, 3.0):
++                    for ev in (8, 12, 24):
++                        pol = make_rule(p1, q, pm, do_splice=True, learner=keep_learner(th, ev), copy=0.5)
++                        res = [replay(r, pol) for r in reqs]
++                        cells = [1000 * sum(res[i][0] for i in idx) / sum(res[i][1] for i in idx) for n, idx in groups if idx]
++                        gains = [c / b - 1 for c, b in zip(cells, bcells)]
++                        best.append((sum(gains) / len(gains), min(gains), p1, q, pm, th, ev))
++    best.sort(reverse=True)
++    print("the rule with the splice, the learner and the copy guard: the best settings by the mean gain of the nine groups (mean, worst group; share, qmin, pmin, kept, trial every)")
++    for b in best[:8]:
++        print(f"  {100 * b[0]:+.2f} %  {100 * b[1]:+.2f} %   {b[2]} {b[3]} {b[4]} {b[5]} {b[6]}")
++    ok = [b for b in best if b[1] >= -0.005]
++    print("  with no group losing more than 0.5 %:", "; ".join(f"{100 * b[0]:+.2f} % ({b[2]} {b[3]} {b[4]} {b[5]} {b[6]})" for b in ok[:4]) or "none")
+diff --git a/engine-q35/d2_ref.py b/engine-q35/d2_ref.py
+new file mode 100644
+index 0000000..ac544b0
+--- /dev/null
++++ b/engine-q35/d2_ref.py
+@@ -0,0 +1,160 @@
++#!/usr/bin/env python3
++"""d2_ref.py DUMP_DIR DRAFTER.gguf [GGUF_PY_DIR]: the DFlash 2 drafter's block in numpy, after llama.cpp's graphs (src/models/dflash.cpp
++build_layers, dflash2.cpp build_dflash2_conv), against what the engine dumped with FNX_DFLASH2_DUMP (card 0): every stage of
++every layer computed here from the engine's own values of the stage before, so the first stage that differs is the one at
++fault; then the whole block from its inputs (the embedding rows and the rings), and the last window's rows of the rings from
++its fc sums. Checks the engine's kernels, not the reading of the model both share."""
++import os
++import sys
++import numpy as np
++if len(sys.argv) > 3:   # llama.cpp's gguf-py, when it is not installed
++    sys.path.insert(0, sys.argv[3])
++from gguf import GGUFReader
++from gguf.quants import dequantize
++
++D, G = sys.argv[1], sys.argv[2]
++N, HD, H, KVH, FF, L, RING, WIN, BLK, NG = 2048, 128, 16, 2, 6144, 5, 2560, 2048, 8, 128
++meta = dict(l.split() for l in open(f"{D}/meta.txt"))
++P, lo, win_pos, win_T = int(meta["P"]), int(meta["lo"]), int(meta["win_pos"]), int(meta["win_T"])
++r = GGUFReader(G)
++base = float(r.fields["dflash.rope.freq_base"].contents())
++eps = float(r.fields["dflash.attention.layer_norm_rms_epsilon"].contents())
++T = {t.name: t for t in r.tensors}
++_w = {}
++
++
++def W(name):   # [rows][cols] float64
++    if name not in _w:
++        t = T[name]
++        _w[name] = dequantize(t.data, t.tensor_type).astype(np.float64).reshape([int(x) for x in reversed(t.shape)])
++    return _w[name]
++
++
++def rms(x, w):
++    return x / np.sqrt((x ** 2).mean(-1, keepdims=True) + eps) * w
++
++
++def rope(x, pos):   # x [T][heads][128], NeoX pairs (i, i + 64)
++    j = np.arange(64)
++    th = np.asarray(pos, dtype=np.float64)[:, None, None] * (base ** (-2.0 * j / HD))[None, None, :]
++    c, s = np.cos(th), np.sin(th)
++    a, b = x[..., :64], x[..., 64:]
++    return np.concatenate([a * c - b * s, a * s + b * c], -1)
++
++
++def conv(y, dyn, b, side):   # y [R][N]; dyn [R][2 sides][2 taps][N / 16]; b [2 sides][2 taps][N]
++    d = dyn.reshape(-1, 2, 2, NG)[:, side]            # [R][2][NG]
++    w = np.repeat(d, 16, axis=-1) + b[side][None]     # [R][2][N]
++    out = w[:, 0] * y
++    out[1:] += w[1:, 1] * y[:-1]
++    return out
++
++
++def attend(q, kblk, vblk, il):   # q [R][H][HD] roped; block K / V [R][KVH][HD]; the context from the rings
++    ao = np.zeros((BLK, H, HD))
++    for t in range(BLK):
++        idx = np.arange(max(P - (WIN - 1) + t, lo, 0), P) % RING
++        for h in range(H):
++            g = h // (H // KVH)
++            K = np.concatenate([kc[il, idx, g], kblk[: t + 1, g]])
++            V = np.concatenate([vc[il, idx, g], vblk[: t + 1, g]])
++            s = K @ q[t, h] / np.sqrt(HD)
++            pr = np.exp(s - s.max())
++            ao[t, h] = (pr / pr.sum()) @ V
++    return ao.reshape(BLK, N)
++
++
++def cmpr(name, eng, ref, quiet=False):
++    a, b = eng.astype(np.float64).reshape(len(ref), -1), ref.reshape(len(ref), -1)
++    cos = [float((a[i] * b[i]).sum() / (np.linalg.norm(a[i]) * np.linalg.norm(b[i]) + 1e-30)) for i in range(len(a))]
++    rel = float(np.abs(a - b).max() / (np.abs(b).max() + 1e-30))
++    bad = min(cos) < 0.9999
++    if not quiet or bad:
++        print(f"{'** ' if bad else '   '}{name}: max |diff| / max |value| {rel:.2e}; cosine per row min {min(cos):.6f}" + (f"  rows: {' '.join(f'{c:.4f}' for c in cos)}" if bad else ""))
++    return bad
++
++
++def dump(il, name, shape):
++    f = f"{D}/L{il}.{name}.bin"
++    return np.fromfile(f, np.float32).astype(np.float64).reshape(shape) if os.path.exists(f) else None
++
++
++emb = np.fromfile(f"{D}/emb.bin", np.float32).reshape(2, N).astype(np.float64)
++kc = np.fromfile(f"{D}/kc.bin", np.float16).reshape(L, RING, KVH, HD).astype(np.float64)
++vc = np.fromfile(f"{D}/vc.bin", np.float16).reshape(L, RING, KVH, HD).astype(np.float64)
++x_eng = np.fromfile(f"{D}/x.bin", np.float32).reshape(BLK, N)
++hid_eng = np.fromfile(f"{D}/hid.bin", np.float32).reshape(BLK - 1, N)
++x0 = np.concatenate([emb[:1], np.repeat(emb[1:], BLK - 1, 0)])
++pos = P + np.arange(BLK)
++bidx = pos % RING
++print(f"block at position {P}, the ring from {lo}")
++# ---- stage by stage, each from the engine's own values of the stage before
++if dump(0, "xn", (BLK, N)) is not None:
++    nbad = 0
++    xp = x0
++    for il in range(L):
++        p = f"blk.{il}."
++        e = {n: dump(il, n, s) for n, s in (("xn", (BLK, N)), ("dyn", (BLK, 4 * NG)), ("c", (BLK, N)), ("qkv", (BLK, N + 512)), ("qrope", (BLK, N + 512)),
++                                              ("ao", (BLK, N)), ("o", (BLK, N)), ("xa", (BLK, N)), ("c2", (BLK, N)), ("gu", (BLK, 2 * FF)), ("h", (BLK, FF)),
++                                              ("o2", (BLK, N)), ("x", (BLK, N)))}
++        ab, mb = W(p + "attn_conv_base").reshape(2, 2, N), W(p + "ffn_conv_base").reshape(2, 2, N)
++        nbad += cmpr(f"layer {il} xn    (rms, attn_norm)", e["xn"], rms(xp, W(p + "attn_norm.weight")), True)
++        nbad += cmpr(f"layer {il} dyn   (attn_conv_proj)", e["dyn"], e["xn"] @ W(p + "attn_conv_proj.weight").T, True)
++        nbad += cmpr(f"layer {il} c     (conv in)", e["c"], conv(e["xn"], e["dyn"], ab, 0), True)
++        wqkv = np.concatenate([W(p + "attn_q.weight"), W(p + "attn_k.weight"), W(p + "attn_v.weight")])
++        nbad += cmpr(f"layer {il} qkv   (attn_q | k | v)", e["qkv"], e["c"] @ wqkv.T, True)
++        q = rope(rms(e["qkv"][:, :N].reshape(BLK, H, HD), W(p + "attn_q_norm.weight")), pos)
++        nbad += cmpr(f"layer {il} q     (head norm, rope)", e["qrope"][:, :N], q.reshape(BLK, N), True)
++        k = rope(rms(e["qkv"][:, N:N + 256].reshape(BLK, KVH, HD), W(p + "attn_k_norm.weight")), pos)
++        nbad += cmpr(f"layer {il} K     (the block's rows in the ring)", kc[il, bidx].reshape(BLK, -1), k.reshape(BLK, -1), True)
++        nbad += cmpr(f"layer {il} V     (the block's rows in the ring)", vc[il, bidx].reshape(BLK, -1), e["qkv"][:, N + 256:], True)
++        nbad += cmpr(f"layer {il} ao    (attention)", e["ao"], attend(e["qrope"][:, :N].reshape(BLK, H, HD), kc[il, bidx], vc[il, bidx], il), True)
++        nbad += cmpr(f"layer {il} o     (attn_output)", e["o"], e["ao"] @ W(p + "attn_output.weight").T, True)
++        nbad += cmpr(f"layer {il} xa    (+ conv out)", e["xa"], xp + conv(e["o"], e["dyn"], ab, 1), True)
++        xn2 = rms(e["xa"], W(p + "ffn_norm.weight"))
++        dyn2 = xn2 @ W(p + "ffn_conv_proj.weight").T
++        nbad += cmpr(f"layer {il} c2    (ffn_norm, ffn_conv_proj, conv in)", e["c2"], conv(xn2, dyn2, mb, 0), True)
++        wgu = np.concatenate([W(p + "ffn_gate.weight"), W(p + "ffn_up.weight")])
++        nbad += cmpr(f"layer {il} gu    (ffn_gate | up)", e["gu"], e["c2"] @ wgu.T, True)
++        g = e["gu"][:, :FF]
++        with np.errstate(over="ignore"):
++            nbad += cmpr(f"layer {il} h     (silu(gate) up)", e["h"], g / (1.0 + np.exp(-g)) * e["gu"][:, FF:], True)
++        nbad += cmpr(f"layer {il} o2    (ffn_down)", e["o2"], e["h"] @ W(p + "ffn_down.weight").T, True)
++        nbad += cmpr(f"layer {il} x     (+ conv out)", e["x"], e["xa"] + conv(e["o2"], dyn2, mb, 1), True)
++        xp = e["x"]
++    print(f"stage by stage: {nbad} of {L * 16} stages differ" + ("" if nbad else " (every stage follows from the one before it)"))
++# ---- the whole block from its inputs
++x = x0.copy()
++for il in range(L):
++    p = f"blk.{il}."
++    ab, mb = W(p + "attn_conv_base").reshape(2, 2, N), W(p + "ffn_conv_base").reshape(2, 2, N)
++    xn = rms(x, W(p + "attn_norm.weight"))
++    dyn = xn @ W(p + "attn_conv_proj.weight").T
++    c = conv(xn, dyn, ab, 0)
++    q = rope(rms((c @ W(p + "attn_q.weight").T).reshape(BLK, H, HD), W(p + "attn_q_norm.weight")), pos)
++    k = rope(rms((c @ W(p + "attn_k.weight").T).reshape(BLK, KVH, HD), W(p + "attn_k_norm.weight")), pos)
++    v = (c @ W(p + "attn_v.weight").T).reshape(BLK, KVH, HD)
++    x = x + conv(attend(q, k, v, il) @ W(p + "attn_output.weight").T, dyn, ab, 1)
++    xn = rms(x, W(p + "ffn_norm.weight"))
++    dyn = xn @ W(p + "ffn_conv_proj.weight").T
++    c = conv(xn, dyn, mb, 0)
++    gt = c @ W(p + "ffn_gate.weight").T
++    with np.errstate(over="ignore"):
++        hh = gt / (1.0 + np.exp(-gt)) * (c @ W(p + "ffn_up.weight").T)
++    x = x + conv(hh @ W(p + "ffn_down.weight").T, dyn, mb, 1)
++hid = rms(x[1:], W("output_norm.weight"))
++cmpr("the whole block: residual after the layers", x_eng, x)
++cmpr("the whole block: hidden rows after the output norm", hid_eng, hid)
++# ---- the last window's rows in the rings, from its fc sums
++if win_pos >= 0 and win_T > 0:
++    n = min(win_T, max(0, P - win_pos))   # rows the block did not write over
++    if n > 0:
++        cx = np.fromfile(f"{D}/cx.bin", np.float32).reshape(-1, N)[:n].astype(np.float64)
++        xin = rms(cx, W("enc.output_norm.weight"))
++        for il in (0, L - 1):
++            p = f"blk.{il}."
++            k = rope(rms((xin @ W(p + "attn_k.weight").T).reshape(n, KVH, HD), W(p + "attn_k_norm.weight")), win_pos + np.arange(n))
++            v = (xin @ W(p + "attn_v.weight").T).reshape(n, KVH, HD)
++            idx = (win_pos + np.arange(n)) % RING
++            cmpr(f"layer {il}: the window's {n} K rows in the ring", kc[il, idx].reshape(n, -1), k.reshape(n, -1))
++            cmpr(f"layer {il}: the window's {n} V rows in the ring", vc[il, idx].reshape(n, -1), v.reshape(n, -1))
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index b4461b7..1849be6 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -73,6 +73,8 @@ set(_sp_engine
+     ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
+ # the CPU expert path's decoders and pool (FNX_CPU_EXPERTS, src/p100_cpu.cuh; Scream-P100 #7 / #12): plain C++, the host compiler's
+ list(APPEND _sp_engine ${_sp}/src/cpu_experts.cpp)
++# the DFlash 2 drafter of Qwen4-35B-A3B (FNX_DFLASH2, src/dflash2.hpp): empty for the other models
++list(APPEND _sp_engine ${_sp}/src/dflash2.cu)
+ if(_fnx_hip)
+   list(APPEND _sp_engine ${_sp}/src/selftest.cu)   # the kernel self-test of a card Strata has not run the split on (hip/selftest_policy.hpp)
+ endif()
+diff --git a/engine/src/dflash2.cu b/engine/src/dflash2.cu
+new file mode 100644
+index 0000000..fb61013
+--- /dev/null
++++ b/engine/src/dflash2.cu
+@@ -0,0 +1,1001 @@
++// dflash2.cu - the DFlash 2 drafter for Qwen4-35B-A3B (see dflash2.hpp): its kernels, its loader, and the Engine's side of it
++// (the context from a window's rows, the block pass, the selector's walk).
++#include "dflash2.hpp"
++
++#if FNX_35B
++
++#include "engine_parts.hpp"
++#include "env.hpp"
++#include "kernels.hpp"
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <functional>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace fnx {
++
++namespace {
++
++inline cudaStream_t S(void* st) { return (cudaStream_t) st; }
++inline unsigned grid(size_t n, int per = 256) { return (unsigned) ((n + per - 1) / per); }
++
++__device__ __forceinline__ float d2_wsum(float v) {
++#pragma unroll
++    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++    return v;
++}
++__device__ __forceinline__ float d2_wmax(float v) {
++#pragma unroll
++    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
++    return v;
++}
++
++// a tap: the mean of the HC residual streams of T rows as the layer's hc read sees them (R, and the block before's output bo still to
++// be added with its scatter weights 2 sigmoid(inj / HC): hc.cuh rprime)
++__device__ __forceinline__ float d2_tap(const float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj, int t, int c) {
++    float a = 0.0f;
++#pragma unroll
++    for (int s = 0; s < HC; ++s) {
++        float r = R[(size_t) t * D + s * N + c];
++        if (bo) r = fmaf(bo[(size_t) t * N + c], 2.0f / (1.0f + expf(-inj[t * HC + s] / (float) HC)), r);
++        a += r;
++    }
++    return a * (1.0f / (float) HC);
++}
++__global__ void k_d2_tap(const float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj, int T, float* __restrict__ out) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < T * N) out[i] = d2_tap(R, bo, inj, i / N, i % N);
++}
++__global__ void k_d2_acc(float* __restrict__ y, const float* __restrict__ x, size_t n, int add) {
++    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) y[i] = add ? y[i] + x[i] : x[i];
++}
++
++// y[t] = x[t] / sqrt(mean(x[t]^2) + eps) * w (N values a row, a block a row)
++__global__ void __launch_bounds__(256) k_d2_rms(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, float eps) {
++    __shared__ float red[8];
++    const int t = blockIdx.x, tid = threadIdx.x;
++    const float* xr = x + (size_t) t * N;
++    float v[N / 256], ss = 0.0f;
++#pragma unroll
++    for (int k = 0; k < N / 256; ++k) {
++        v[k] = xr[tid + 256 * k];
++        ss += v[k] * v[k];
++    }
++    ss = d2_wsum(ss);
++    if ((tid & 31) == 0) red[tid >> 5] = ss;
++    __syncthreads();
++    float tot = 0.0f;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) tot += red[k];
++    const float kk = 1.0f / sqrtf(tot / (float) N + eps);
++#pragma unroll
++    for (int k = 0; k < N / 256; ++k) y[(size_t) t * N + tid + 256 * k] = v[k] * kk * w[tid + 256 * k];
++}
++
++// the block's input rows: the anchor's embedding row, then the mask token's
++__global__ void k_d2_block_in(const float* __restrict__ emb, float* __restrict__ x, int R) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < R * N) x[i] = emb[(i < N ? 0 : N) + i % N];
++}
++
++// the two-tap grouped dynamic convolution of R rows: out[t][e] = (b[0][e] + d[t][side][0][e / 16]) y[t][e] + (t >= 1: (b[1][e] +
++// d[t][side][1][e / 16]) y[t - 1][e]); d = the rows' projections [R][2 sides][2 taps][N / 16], b = the base kernels [2 sides][2 taps][N]
++// (llama.cpp build_dflash2_conv). acc: out += it (the residual stream) instead of out = it
++__global__ void k_d2_conv(const float* __restrict__ y, const float* __restrict__ d, const float* __restrict__ b, int side, float* __restrict__ out,
++                          int acc) {
++    const int t = blockIdx.y, e = blockIdx.x * blockDim.x + threadIdx.x;
++    if (e >= N) return;
++    const float* dt = d + (size_t) t * D2DYN + side * 2 * D2NG;
++    const float* bs = b + (size_t) side * 2 * N;
++    float o = (bs[e] + dt[e / D2G]) * y[(size_t) t * N + e];
++    if (t > 0) o += (bs[N + e] + dt[D2NG + e / D2G]) * y[(size_t) (t - 1) * N + e];
++    out[(size_t) t * N + e] = acc ? out[(size_t) t * N + e] + o : o;
++}
++
++// per head (D2HD values) of row t at x + t * ldx: rms * w, then NeoX RoPE at *pos0 + t (pairs i, i + 64), in place
++__global__ void __launch_bounds__(D2HD) k_d2_headrope(float* x, int ldx, const float* __restrict__ w, float eps, const int* __restrict__ pos0,
++                                                      float base) {
++    __shared__ float red[4];
++    __shared__ float hv[D2HD];
++    const int t = blockIdx.y, h = blockIdx.x, i = threadIdx.x;
++    float* xr = x + (size_t) t * ldx + h * D2HD;
++    float a = xr[i];
++    const float ss = d2_wsum(a * a);
++    if ((i & 31) == 0) red[i >> 5] = ss;
++    __syncthreads();
++    a = a * (1.0f / sqrtf((red[0] + red[1] + red[2] + red[3]) / (float) D2HD + eps)) * w[i];
++    hv[i] = a;
++    __syncthreads();
++    const float p = (float) (pos0[0] + t);
++    const int j = i & 63;
++    const float th = p * powf(base, -2.0f * (float) j / (float) D2HD);
++    float c, s;
++    sincosf(th, &s, &c);
++    xr[i] = i < 64 ? hv[i] * c - hv[i + 64] * s : hv[i - 64] * s + hv[i] * c;
++}
++// k | v rows of nl layers ([T] rows at kv + t * ldkv, layer il's k at il * 2 * D2KVD, its v D2KVD after) into the rings at
++// (*pos0 + t) % D2RING: K = rope(rms_head(k) * k_norm), V as it is. A block per (layer, KV head, row)
++__global__ void __launch_bounds__(D2HD) k_d2_kvstore(const float* __restrict__ kv, int ldkv, const float* __restrict__ kn, float eps,
++                                                     const int* __restrict__ pos0, float base, __half* __restrict__ kc, __half* __restrict__ vc) {
++    __shared__ float red[4];
++    __shared__ float hv[D2HD];
++    const int il = blockIdx.x / D2KVH, h = blockIdx.x % D2KVH, t = blockIdx.y, i = threadIdx.x;
++    const float* kr = kv + (size_t) t * ldkv + il * 2 * D2KVD + h * D2HD;
++    float a = kr[i];
++    const float ss = d2_wsum(a * a);
++    if ((i & 31) == 0) red[i >> 5] = ss;
++    __syncthreads();
++    a = a * (1.0f / sqrtf((red[0] + red[1] + red[2] + red[3]) / (float) D2HD + eps)) * kn[il * D2HD + i];
++    hv[i] = a;
++    __syncthreads();
++    const int pos = pos0[0] + t;
++    const int j = i & 63;
++    const float th = (float) pos * powf(base, -2.0f * (float) j / (float) D2HD);
++    float c, s;
++    sincosf(th, &s, &c);
++    const float o = i < 64 ? hv[i] * c - hv[i + 64] * s : hv[i - 64] * s + hv[i] * c;
++    const size_t at = ((size_t) il * D2RING + pos % D2RING) * D2KVD + h * D2HD + i;
++    kc[at] = __float2half(o);
++    vc[at] = __float2half(kr[D2KVD + i]);
++}
++
++// the block's attention, a part of D2KC keys of one KV head for R rows x 4 of its 8 query heads (blockIdx.y = KV head * 2 + half):
++// keys j in [j0, j0 + D2KC) of the ring; row t sees max(P - (D2WIN - 1) + t, vlo) <= j <= P + t (causal; P = ctl[0], vlo = ctl[1]: the
++// oldest position the ring holds). q: row t's head h at q + t * ldq + h * D2HD. Out (m, l, acc[D2HD]) per (t, head, part)
++__global__ void __launch_bounds__(256) k_d2_attn(const float* __restrict__ q, int ldq, const __half* __restrict__ kc, const __half* __restrict__ vc,
++                                                 const int* __restrict__ ctl, int R, float* __restrict__ part) {
++    __shared__ __align__(16) float qs[D2BLK * 4][D2HD];   // 16 KB
++    __shared__ __align__(16) __half ks[D2KC][D2HD + 2];
++    __shared__ __align__(16) __half vs[D2KC][D2HD];
++    __shared__ float ps[D2BLK * 4][D2KC];
++    const int p = blockIdx.x, g = blockIdx.y >> 1, hb = g * D2QPK + (blockIdx.y & 1) * 4, tid = threadIdx.x, w = tid >> 5, l = tid & 31;
++    const int P = ctl[0], vlo = ctl[1], lo = P - (D2WIN - 1);
++    const int jb = max(max(0, lo), vlo), j0 = jb + p * D2KC, hi = P + R, j1 = min(hi, j0 + D2KC), nq = R * 4;
++    for (int i = tid; i < nq * D2HD; i += 256) {   // query qi = t * 4 + k: row t, head hb + k
++        const int qi = i / D2HD, dd = i % D2HD;
++        qs[qi][dd] = q[(size_t) (qi >> 2) * ldq + (hb + (qi & 3)) * D2HD + dd];
++    }
++    for (int i = tid; i < D2KC * D2HD / 2; i += 256) {
++        const int jj = i / (D2HD / 2), dd = (i % (D2HD / 2)) * 2, j = j0 + jj;
++        __half2 kv = __float2half2_rn(0.0f), vv = kv;
++        if (j < j1) {
++            const size_t r = (size_t) (j % D2RING) * D2KVD + g * D2HD + dd;
++            kv = *(const __half2*) (kc + r);
++            vv = *(const __half2*) (vc + r);
++        }
++        *(__half2*) &ks[jj][dd] = kv;
++        *(__half2*) &vs[jj][dd] = vv;
++    }
++    __syncthreads();
++    const float sc = 1.0f / sqrtf((float) D2HD);
++    for (int qq = 0; qq < 4; ++qq) {
++        const int qi = w * 4 + qq;
++        if (qi >= nq) break;
++        const int j = j0 + l, t = qi >> 2;
++        float s = -INFINITY;
++        if (j < j1 && j >= lo + t && j <= P + t) {
++            float a = 0.0f;
++#pragma unroll 8
++            for (int dd = 0; dd < D2HD; dd += 2) {
++                const float2 kf = __half22float2(*(const __half2*) &ks[l][dd]);
++                a += qs[qi][dd] * kf.x + qs[qi][dd + 1] * kf.y;
++            }
++            s = a * sc;
++        }
++        const float m = d2_wmax(s);
++        const float e = m == -INFINITY ? 0.0f : expf(s - m);
++        const float sum = d2_wsum(e);
++        ps[qi][l] = e;
++        float* o = part + (((size_t) t * D2H + hb + (qi & 3)) * D2NP + p) * (D2HD + 2);
++        if (l == 0) { o[0] = m; o[1] = sum; }
++    }
++    __syncthreads();
++    for (int qq = 0; qq < 4; ++qq) {
++        const int qi = w * 4 + qq;
++        if (qi >= nq) break;
++        const int t = qi >> 2;
++        float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
++        for (int jj = 0; jj < D2KC; ++jj) {
++            const float pj = ps[qi][jj];
++            const uint2 vw = *(const uint2*) &vs[jj][l * 4];
++            const float2 v01 = __half22float2(*(const __half2*) &vw.x), v23 = __half22float2(*(const __half2*) &vw.y);
++            a0 += pj * v01.x; a1 += pj * v01.y; a2 += pj * v23.x; a3 += pj * v23.y;
++        }
++        float* o = part + (((size_t) t * D2H + hb + (qi & 3)) * D2NP + p) * (D2HD + 2) + 2 + l * 4;
++        o[0] = a0; o[1] = a1; o[2] = a2; o[3] = a3;
++    }
++}
++__global__ void __launch_bounds__(D2HD) k_d2_comb(const float* __restrict__ part, float* __restrict__ out) {   // out [R][D2H][D2HD]
++    const int t = blockIdx.y, h = blockIdx.x;
++    const float* p = part + ((size_t) t * D2H + h) * D2NP * (D2HD + 2);
++    float M = -INFINITY;
++    for (int i = 0; i < D2NP; ++i) M = fmaxf(M, p[(size_t) i * (D2HD + 2)]);
++    float L = 0.0f, acc = 0.0f;
++    for (int i = 0; i < D2NP; ++i) {
++        const float* pi = p + (size_t) i * (D2HD + 2);
++        if (pi[1] == 0.0f) continue;
++        const float f = expf(pi[0] - M);
++        L += pi[1] * f;
++        acc += pi[2 + threadIdx.x] * f;
++    }
++    out[((size_t) t * D2H + h) * D2HD + threadIdx.x] = L > 0.0f ? acc / L : 0.0f;
++}
++// h = silu(gate) * up, gu: [R][gate | up]
++__global__ void k_d2_swiglu(const float* __restrict__ gu, float* __restrict__ h, int R) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= R * D2FF) return;
++    const int t = i / D2FF, e = i % D2FF;
++    const float g = gu[(size_t) t * 2 * D2FF + e];
++    h[i] = g / (1.0f + expf(-g)) * gu[(size_t) t * 2 * D2FF + D2FF + e];
++}
++
++// the drafter's GEMV for T <= TT rows of float x: y[t][r] = sum_c q[r][c] d[r][c / 32] x[t][c] (the split Q8_0 layout). After Megla's
++// k_d2_gemv3 (engine-inkling2): 128 threads a block, a lane takes 4 rows (r, r + 128, r + 256, r + 384 of the block's 512), x's
++// 512-column piece staged in shared memory as [column][8]; the weight is scaled once and used for the TT rows. A block is 512 rows x
++// the columns [ch * cch, (ch + 1) * cch); with one column chunk it writes y, else part[ch][t][rows], which k_d2_sum adds in order
++constexpr int D2PC = 512;
++template <int TT>
++__global__ void __launch_bounds__(128) k_d2_gemv(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, int rows, int cols,
++                                                 const float* __restrict__ x, int ldx, int T, int cch, float* __restrict__ y, int ldy,
++                                                 float* __restrict__ part) {
++    __shared__ float4 xs[D2PC * 2];   // 16 KB
++    const int ch = blockIdx.y, cb = ch * cch, ce = min(cols, cb + cch);
++    int rr[4];
++    bool lv[4];
++#pragma unroll
++    for (int a = 0; a < 4; ++a) {
++        rr[a] = blockIdx.x * 512 + a * 128 + threadIdx.x;
++        lv[a] = rr[a] < rows;
++    }
++    float acc[4][TT];
++#pragma unroll
++    for (int a = 0; a < 4; ++a)
++#pragma unroll
++        for (int t = 0; t < TT; ++t) acc[a][t] = 0.0f;
++    for (int p0 = cb; p0 < ce; p0 += D2PC) {
++        const int nc = min(D2PC, ce - p0);
++        __syncthreads();
++        for (int i = threadIdx.x; i < nc * 8; i += 128) {
++            const int c = i >> 3, t = i & 7;
++            ((float*) xs)[i] = t < T ? x[(size_t) t * ldx + p0 + c] : 0.0f;
++        }
++        __syncthreads();
++        for (int b = 0; b < nc / 32; ++b) {
++            const int c = p0 + b * 32;
++            int4 w[4][2];
++            float sc[4];
++#pragma unroll
++            for (int a = 0; a < 4; ++a) {
++                const int8_t* qr = q + (size_t) (lv[a] ? rr[a] : 0) * cols + c;
++                w[a][0] = lv[a] ? __ldg((const int4*) qr) : make_int4(0, 0, 0, 0);
++                w[a][1] = lv[a] ? __ldg((const int4*) (qr + 16)) : make_int4(0, 0, 0, 0);
++                sc[a] = lv[a] ? __half2float(__ushort_as_half(d[(size_t) rr[a] * (cols / 32) + c / 32])) : 0.0f;
++            }
++#pragma unroll
++            for (int j = 0; j < 32; ++j) {
++                const float4 xa = xs[(b * 32 + j) * 2], xb = xs[(b * 32 + j) * 2 + 1];
++                const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
++#pragma unroll
++                for (int a = 0; a < 4; ++a) {
++                    const float wf = sc[a] * (float) ((const int8_t*) &w[a][j >> 4])[j & 15];
++#pragma unroll
++                    for (int t = 0; t < TT; ++t) acc[a][t] += wf * xv[t];
++                }
++            }
++        }
++    }
++#pragma unroll
++    for (int a = 0; a < 4; ++a) {
++        if (!lv[a]) continue;
++        if (gridDim.y == 1) {
++#pragma unroll
++            for (int t = 0; t < TT; ++t)
++                if (t < T) y[(size_t) t * ldy + rr[a]] = acc[a][t];
++        } else {
++#pragma unroll
++            for (int t = 0; t < TT; ++t)
++                if (t < T) part[((size_t) ch * 8 + t) * rows + rr[a]] = acc[a][t];
++        }
++    }
++}
++__global__ void k_d2_sum(const float* __restrict__ part, int nch, int rows, int T, float* __restrict__ y, int ldy) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= rows * T) return;
++    const int t = i / rows, r = i % rows;
++    float s = 0.0f;
++    for (int ch = 0; ch < nch; ++ch) s += part[((size_t) ch * 8 + t) * rows + r];
++    y[(size_t) t * ldy + r] = s;
++}
++
++// a top-D2K (values descending, ties: the smaller index first) of the entries [p * span, min(n, (p + 1) * span)) of row r (r =
++// blockIdx.x, p = blockIdx.y; row r's entries at v + r * ldv); the ids are the entry's index, or ids_in[] at the same place.
++// Out [rows][gridDim.y][D2K]. Two passes make a row's top D2K (D2TS parts, then the D2TS x D2K kept). After Megla's k_d2_top16
++__device__ __forceinline__ bool d2_better(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
++__global__ void __launch_bounds__(128) k_d2_top16(const float* __restrict__ v, const int* __restrict__ ids_in, int ldv, int n, int span,
++                                                  float* __restrict__ ov, int* __restrict__ oi) {
++    __shared__ float sv[128 * D2K];
++    __shared__ int si[128 * D2K];
++    __shared__ float rv[4];
++    __shared__ int ri[4], rp[4];
++    const int tid = threadIdx.x, row = blockIdx.x, p = blockIdx.y;
++    const float* x = v + (size_t) row * ldv;
++    const int* xi = ids_in ? ids_in + (size_t) row * ldv : nullptr;
++    const int e0 = p * span, e1 = min(n, e0 + span);
++    float tv[D2K];
++    int ti[D2K];
++#pragma unroll
++    for (int k = 0; k < D2K; ++k) { tv[k] = -INFINITY; ti[k] = 0x7fffffff; }
++    for (int i = e0 + tid; i < e1; i += 128) {
++        const float a = x[i];
++        const int id = xi ? xi[i] : i;
++        if (id >= 0 && d2_better(a, id, tv[D2K - 1], ti[D2K - 1])) {
++            float ca = a;
++            int ci = id;
++#pragma unroll
++            for (int k = 0; k < D2K; ++k)
++                if (d2_better(ca, ci, tv[k], ti[k])) {
++                    const float sa = tv[k];
++                    const int sj = ti[k];
++                    tv[k] = ca;
++                    ti[k] = ci;
++                    ca = sa;
++                    ci = sj;
++                }
++        }
++    }
++#pragma unroll
++    for (int k = 0; k < D2K; ++k) { sv[tid * D2K + k] = tv[k]; si[tid * D2K + k] = ti[k]; }
++    __syncthreads();
++    int head = 0;
++    float* o = ov + ((size_t) row * gridDim.y + p) * D2K;
++    int* oid = oi + ((size_t) row * gridDim.y + p) * D2K;
++    for (int r = 0; r < D2K; ++r) {
++        float bv = head < D2K ? sv[tid * D2K + head] : -INFINITY;
++        int bi = head < D2K ? si[tid * D2K + head] : 0x7fffffff, bp = tid;
++        for (int s = 16; s; s >>= 1) {
++            const float v2 = __shfl_xor_sync(0xffffffffu, bv, s);
++            const int i2 = __shfl_xor_sync(0xffffffffu, bi, s), p2 = __shfl_xor_sync(0xffffffffu, bp, s);
++            if (d2_better(v2, i2, bv, bi)) { bv = v2; bi = i2; bp = p2; }
++        }
++        if ((tid & 31) == 0) { rv[tid >> 5] = bv; ri[tid >> 5] = bi; rp[tid >> 5] = bp; }
++        __syncthreads();
++        if (tid == 0) {
++            for (int k = 1; k < 4; ++k)
++                if (d2_better(rv[k], ri[k], rv[0], ri[0])) { rv[0] = rv[k]; ri[0] = ri[k]; rp[0] = rp[k]; }
++            o[r] = rv[0];
++            oid[r] = ri[0] == 0x7fffffff ? -1 : ri[0];
++        }
++        __syncthreads();
++        if (tid == rp[0]) ++head;
++        __syncthreads();
++    }
++}
++
++// y[t][.] = m . x[t][.] for T rows, 8 at a time: blocks of 512 rows x column chunks, about 4 blocks an SM in all; part: the card's
++// buffer for the chunks' sums ([chunks][8][rows], D2Card::gpart)
++size_t gemv_part_floats(int rows, int cols, int* nch_out = nullptr, int* cch_out = nullptr) {
++    const int rb = (rows + 511) / 512;
++    int nch = std::max(1, std::min((224 + rb - 1) / rb, cols / 128));
++    const int cch = ((cols + nch - 1) / nch + 31) / 32 * 32;
++    nch = (cols + cch - 1) / cch;
++    if (nch_out) *nch_out = nch;
++    if (cch_out) *cch_out = cch;
++    return nch > 1 ? (size_t) nch * 8 * rows : 0;
++}
++void gemv(const D2Mat& m, const float* x, int ldx, float* y, int ldy, int T, float* part, cudaStream_t st) {
++    int nch = 1, cch = m.cols;
++    gemv_part_floats(m.rows, m.cols, &nch, &cch);
++    const dim3 g((unsigned) ((m.rows + 511) / 512), (unsigned) nch);
++    for (int t0 = 0; t0 < T; t0 += 8) {
++        const int n = std::min(8, T - t0);
++        const float* xt = x + (size_t) t0 * ldx;
++        float* yt = y + (size_t) t0 * ldy;
++        if (n <= 2) k_d2_gemv<2><<<g, 128, 0, st>>>(m.s.q, m.s.d, m.rows, m.cols, xt, ldx, n, cch, yt, ldy, part);
++        else if (n <= 4) k_d2_gemv<4><<<g, 128, 0, st>>>(m.s.q, m.s.d, m.rows, m.cols, xt, ldx, n, cch, yt, ldy, part);
++        else k_d2_gemv<8><<<g, 128, 0, st>>>(m.s.q, m.s.d, m.rows, m.cols, xt, ldx, n, cch, yt, ldy, part);
++        if (nch > 1) k_d2_sum<<<grid((size_t) m.rows * n), 256, 0, st>>>(part, nch, m.rows, n, yt, ldy);
++    }
++}
++
++void* dmalloc(D2Card& d, size_t bytes, bool zero = false) {
++    void* p = nullptr;
++    const cudaError_t e = cudaMalloc(&p, bytes);
++    if (e != cudaSuccess) {
++        cudaGetLastError();
++        size_t fr = 0, tot = 0;
++        cudaMemGetInfo(&fr, &tot);
++        throw std::runtime_error("dflash2: cudaMalloc of " + std::to_string(bytes >> 20) + " MiB on card " + std::to_string(d.dev) + ": " +
++                                 cudaGetErrorString(e) + " (" + std::to_string(fr >> 20) + " MiB free)");
++    }
++    if (zero) ck(cudaMemset(p, 0, bytes), "dflash2: memset");
++    d.allocs.push_back(p);
++    return p;
++}
++template <typename T> T* dnew(D2Card& d, size_t n) { return (T*) dmalloc(d, n * sizeof(T), true); }
++
++// Q8_0 tensors (rows of 34-byte blocks: f16 scale, 32 int8) stacked into one split matrix on the card; col0, ncols: a column block
++D2Mat upload(D2Card& d, const std::vector<const Tensor*>& ts, int col0 = 0, int ncols = -1) {
++    D2Mat m;
++    const int cols_all = (int) ts[0]->ne[0];
++    m.cols = ncols < 0 ? cols_all : ncols;
++    if (cols_all % 32 || m.cols % 32 || col0 % 32 || col0 + m.cols > cols_all) throw std::runtime_error("dflash2: " + ts[0]->name + ": columns not whole blocks");
++    for (const Tensor* t : ts) {
++        if (t->type != T_Q8_0) throw std::runtime_error("dflash2: " + t->name + " is not Q8_0 (the Q8_0 file of the drafter is the one supported)");
++        if ((int) t->ne[0] != cols_all) throw std::runtime_error("dflash2: " + t->name + ": stacked matrices of different widths");
++        m.rows += (int) t->nrows();
++    }
++    std::vector<int8_t> q((size_t) m.rows * m.cols);
++    std::vector<uint16_t> sc((size_t) m.rows * (m.cols / 32));
++    size_t r = 0;
++    for (const Tensor* t : ts)
++        for (int64_t i = 0; i < t->nrows(); ++i, ++r) {
++            const uint8_t* row = t->data + (size_t) i * t->row_bytes();
++            for (int b = 0; b < m.cols / 32; ++b) {
++                const uint8_t* blk = row + (size_t) (col0 / 32 + b) * 34;
++                std::memcpy(&sc[r * (m.cols / 32) + b], blk, 2);
++                std::memcpy(&q[r * m.cols + (size_t) b * 32], blk + 2, 32);
++            }
++        }
++    m.s.q = (int8_t*) dmalloc(d, q.size());
++    m.s.d = (uint16_t*) dmalloc(d, sc.size() * 2);
++    ck(cudaMemcpy(m.s.q, q.data(), q.size(), cudaMemcpyHostToDevice), "dflash2: weights");
++    ck(cudaMemcpy(m.s.d, sc.data(), sc.size() * 2, cudaMemcpyHostToDevice), "dflash2: scales");
++    return m;
++}
++float* upload_f32(D2Card& d, const std::vector<const Tensor*>& ts, size_t each) {
++    std::vector<float> v;
++    for (const Tensor* t : ts) {
++        if (t->type != T_F32 || t->nbytes != each * 4) throw std::runtime_error("dflash2: " + t->name + ": not " + std::to_string(each) + " f32 values");
++        const float* f = (const float*) t->data;
++        v.insert(v.end(), f, f + each);
++    }
++    float* p = (float*) dmalloc(d, v.size() * 4);
++    ck(cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice), "dflash2: norms");
++    return p;
++}
++
++}  // namespace
++
++// ---- the kernels' host wrappers
++void d2_tap_rows(const float* R, const float* bo, const float* inj, int T, float* out, void* st) {
++    k_d2_tap<<<grid((size_t) T * N), 256, 0, S(st)>>>(R, bo, inj, T, out);
++}
++void d2_fc(const D2Card& d, const D2Mat& fck, const float* taps, int T, bool add, void* st) {
++    gemv(fck, taps, N, d.kvb, N, T, d.gpart, S(st));
++    k_d2_acc<<<grid((size_t) T * N), 256, 0, S(st)>>>(d.cx, d.kvb, (size_t) T * N, add ? 1 : 0);
++}
++void d2_acc(float* y, const float* x, size_t n, bool add, void* st) {
++    k_d2_acc<<<std::min<unsigned>(grid(n), 4096u), 256, 0, S(st)>>>(y, x, n, add ? 1 : 0);
++}
++void d2_ingest(const Dflash2& d2, const D2Card& d, const float* cx, int T, const int* pos0, void* st) {
++    k_d2_rms<<<T, 256, 0, S(st)>>>(cx, d.hnorm, d.xin, d2.eps);
++    gemv(d.kv_all, d.xin, N, d.kvb, D2L * 2 * D2KVD, T, d.gpart, S(st));
++    k_d2_kvstore<<<dim3(D2L * D2KVH, T), D2HD, 0, S(st)>>>(d.kvb, D2L * 2 * D2KVD, d.kn_all, d2.eps, pos0, d2.rope_base, (__half*) d.kc,
++                                                          (__half*) d.vc);
++}
++
++// ---- the loader
++Dflash2::Dflash2(const Model& m, const std::string& gguf) : g(gguf) {
++    if (m.cards.size() != (size_t) NCARD) throw std::runtime_error("dflash2: a model on " + std::to_string(NCARD) + " cards");
++    const auto num = [&](const char* key, long long want) {
++        if (!g.has(key)) throw std::runtime_error(std::string("dflash2: the file has no ") + key);
++        const long long v = (long long) g.i(key);
++        if (want >= 0 && v != want) throw std::runtime_error(std::string("dflash2: ") + key + " = " + std::to_string(v) + ", this build is for " + std::to_string(want));
++        return v;
++    };
++    num("dflash.block_count", D2L);
++    num("dflash.embedding_length", N);
++    num("dflash.feed_forward_length", D2FF);
++    num("dflash.attention.head_count", D2H);
++    num("dflash.attention.head_count_kv", D2KVH);
++    num("dflash.block_size", D2BLK);
++    num("dflash.conv_kernel_size", 2);
++    num("dflash.conv_group_size", D2G);
++    num("dflash.selector_rank", D2RANK);
++    num("dflash.selector_top_k", D2K);
++    num("dflash.attention.sliding_window", D2WIN);
++    mask_token = (int) num("tokenizer.ggml.mask_token_id", -1);
++    if (mask_token < 0 || mask_token >= m.vocab) throw std::runtime_error("dflash2: the mask token is outside the model's vocabulary");
++    if (g.has("dflash.rope.freq_base")) rope_base = (float) g.num("dflash.rope.freq_base");
++    if (g.has("dflash.attention.layer_norm_rms_epsilon")) eps = (float) g.num("dflash.attention.layer_norm_rms_epsilon");
++    const std::vector<int64_t> tl = g.ia("dflash.target_layers");
++    if ((int) tl.size() != D2TAPS) throw std::runtime_error("dflash2: " + std::to_string(tl.size()) + " target layers, this build is for " + std::to_string(D2TAPS));
++    std::fill(tap_of, tap_of + NL, -1);
++    for (int k = 0; k < D2TAPS; ++k) {
++        taps[k] = (int) tl[(size_t) k];
++        if (taps[k] <= PLE_LAYER || taps[k] >= NL || (k > 0 && taps[k] <= taps[k - 1]))
++            throw std::runtime_error("dflash2: the target layers must ascend inside the model's layers after its n-gram layer");
++        tap_of[taps[k]] = k;
++    }
++    sel_prev = &g.t("selector_predecessor.weight");
++    sel_next = &g.t("selector_successor.weight");
++    for (const Tensor* t : {sel_prev, sel_next})
++        if (t->type != T_Q8_0 || t->ne[0] != D2RANK || t->nrows() != m.vocab) throw std::runtime_error("dflash2: " + t->name + ": not [vocabulary][256] Q8_0");
++    const auto bt = [&](int il, const char* name) { return &g.t("blk." + std::to_string(il) + "." + name); };
++    cards.resize((size_t) NCARD);
++    size_t part_max = 0;
++    const auto part_of = [&](const D2Mat& mt) { part_max = std::max(part_max, gemv_part_floats(mt.rows, mt.cols)); };
++    for (int c = 0; c < NCARD; ++c) {
++        D2Card& d = cards[(size_t) c];
++        d.dev = m.cards[(size_t) c].dev;
++        ck(cudaSetDevice(d.dev), "dflash2: set");
++        const Tensor* fc = &g.t("fc.weight");
++        if (fc->ne[0] != (int64_t) D2TAPS * N || fc->nrows() != N) throw std::runtime_error("dflash2: fc.weight is not [N][5 N]");
++        for (int k = 0; k < D2TAPS; ++k) d.fck[k] = upload(d, {fc}, k * N, N), part_of(d.fck[k]);
++        std::vector<const Tensor*> kv, kn;
++        for (int il = 0; il < D2L; ++il) {
++            kv.push_back(bt(il, "attn_k.weight")), kv.push_back(bt(il, "attn_v.weight"));
++            kn.push_back(bt(il, "attn_k_norm.weight"));
++            d.qkv[il] = upload(d, {bt(il, "attn_q.weight"), bt(il, "attn_k.weight"), bt(il, "attn_v.weight")});
++            d.wo[il] = upload(d, {bt(il, "attn_output.weight")});
++            d.gu[il] = upload(d, {bt(il, "ffn_gate.weight"), bt(il, "ffn_up.weight")});
++            d.down[il] = upload(d, {bt(il, "ffn_down.weight")});
++            d.aproj[il] = upload(d, {bt(il, "attn_conv_proj.weight")});
++            d.mproj[il] = upload(d, {bt(il, "ffn_conv_proj.weight")});
++            if (d.qkv[il].rows != D2QKV || d.qkv[il].cols != N || d.wo[il].rows != N || d.wo[il].cols != D2Q || d.gu[il].rows != 2 * D2FF ||
++                d.gu[il].cols != N || d.down[il].rows != N || d.down[il].cols != D2FF || d.aproj[il].rows != D2DYN || d.mproj[il].rows != D2DYN)
++                throw std::runtime_error("dflash2: layer " + std::to_string(il) + ": shapes this build does not know");
++            for (const D2Mat* mt : {&d.qkv[il], &d.wo[il], &d.gu[il], &d.down[il], &d.aproj[il], &d.mproj[il]}) part_of(*mt);
++            d.anorm[il] = upload_f32(d, {bt(il, "attn_norm.weight")}, N);
++            d.fnorm[il] = upload_f32(d, {bt(il, "ffn_norm.weight")}, N);
++            d.qn[il] = upload_f32(d, {bt(il, "attn_q_norm.weight")}, D2HD);
++            d.abase[il] = upload_f32(d, {bt(il, "attn_conv_base")}, (size_t) 4 * N);
++            d.mbase[il] = upload_f32(d, {bt(il, "ffn_conv_base")}, (size_t) 4 * N);
++        }
++        d.kv_all = upload(d, kv);
++        part_of(d.kv_all);
++        d.kn_all = upload_f32(d, kn, D2HD);
++        d.selh = upload(d, {&g.t("selector_hidden.weight")});
++        part_of(d.selh);
++        if (d.selh.rows != D2RANK || d.selh.cols != N) throw std::runtime_error("dflash2: selector_hidden.weight is not [256][N]");
++        d.hnorm = upload_f32(d, {&g.t("enc.output_norm.weight")}, N);
++        d.onorm = upload_f32(d, {&g.t("output_norm.weight")}, N);
++        d.kc = dnew<uint16_t>(d, (size_t) D2L * D2RING * D2KVD);
++        d.vc = dnew<uint16_t>(d, (size_t) D2L * D2RING * D2KVD);
++        d.cx = dnew<float>(d, (size_t) MAXT * N);
++        d.xin = dnew<float>(d, (size_t) MAXT * N);
++        d.kvb = dnew<float>(d, (size_t) MAXT * D2L * 2 * D2KVD);
++        d.emb = dnew<float>(d, (size_t) 2 * N);
++        d.x = dnew<float>(d, (size_t) D2BLK * N);
++        d.xn = dnew<float>(d, (size_t) D2BLK * N);
++        d.c = dnew<float>(d, (size_t) D2BLK * N);
++        d.dyn = dnew<float>(d, (size_t) D2BLK * D2DYN);
++        d.qkvb = dnew<float>(d, (size_t) D2BLK * D2QKV);
++        d.ao = dnew<float>(d, (size_t) D2BLK * D2Q);
++        d.o = dnew<float>(d, (size_t) D2BLK * N);
++        d.gub = dnew<float>(d, (size_t) D2BLK * 2 * D2FF);
++        d.h = dnew<float>(d, (size_t) D2BLK * D2FF);
++        d.part = dnew<float>(d, (size_t) D2BLK * D2H * D2NP * (D2HD + 2));
++        d.hid = dnew<float>(d, (size_t) D2BLK * N);
++        d.hq = dmalloc(d, (size_t) D2BLK * q8_1_bytes(N), true);
++        d.xq = dmalloc(d, (size_t) D2BLK * q8_1_bytes(D2FF), true);
++        d.gout = dnew<float>(d, (size_t) D2BLK * D2RANK);
++        d.tv1 = dnew<float>(d, (size_t) D2BLK * D2TS * D2K);
++        d.ti1 = dnew<int>(d, (size_t) D2BLK * D2TS * D2K);
++        d.tv = dnew<float>(d, (size_t) D2BLK * D2K);
++        d.ti = dnew<int>(d, (size_t) D2BLK * D2K);
++        d.ctl = dnew<int>(d, 4);
++        d.pcx = dnew<float>(d, (size_t) D2RING * N);
++        d.ptmp = dnew<float>(d, (size_t) D2WIN * N);
++        d.ph16 = dnew<uint16_t>(d, (size_t) D2WIN * N);
++        d.ppos = dnew<int>(d, (size_t) D2RING / MAXT + 1);
++        d.taps = dnew<float>(d, (size_t) D2TAPS * MAXT * N);
++        cudaStream_t ss;
++        cudaEvent_t e1, e2;
++        ck(cudaStreamCreateWithFlags(&ss, cudaStreamNonBlocking), "dflash2: stream");
++        ck(cudaEventCreateWithFlags(&e1, cudaEventDisableTiming), "dflash2: event");
++        ck(cudaEventCreateWithFlags(&e2, cudaEventDisableTiming), "dflash2: event");
++        d.side_st = ss, d.ev_fork = e1, d.ev_join = e2;
++        ck(cudaEventCreate(&e1), "dflash2: event");
++        ck(cudaEventCreate(&e2), "dflash2: event");
++        d.ev_b0 = e1, d.ev_b1 = e2;
++    }
++    for (D2Card& d : cards) {
++        ck(cudaSetDevice(d.dev), "dflash2: set");
++        d.gpart = dnew<float>(d, std::max<size_t>(part_max, 1));
++    }
++    const auto hnew = [&](size_t bytes) {
++        void* p = nullptr;
++        ck(cudaHostAlloc(&p, bytes, cudaHostAllocPortable), "dflash2: page-locked host memory");
++        std::memset(p, 0, bytes);
++        pinned.push_back(p);
++        return p;
++    };
++    h_tv = (float*) hnew((size_t) NCARD * D2BLK * D2K * 4);
++    h_ti = (int*) hnew((size_t) NCARD * D2BLK * D2K * 4);
++    h_gate = (float*) hnew((size_t) D2BLK * D2RANK * 4);
++    h_emb = (float*) hnew((size_t) 2 * N * 4);
++    h_ctl = (int*) hnew(4 * sizeof(int));
++    h_pos = (int*) hnew(((size_t) D2RING / MAXT + 1) * sizeof(int));
++    h_pcx = (float*) hnew((size_t) D2RING * N * 4);
++    std::fprintf(stderr, "dflash2: %s: %d layers, block %d, taps at layers %d %d %d %d %d, mask token %d, on %d card(s)\n", gguf.c_str(), D2L, D2BLK,
++                 taps[0], taps[1], taps[2], taps[3], taps[4], mask_token, NCARD);
++}
++
++Dflash2::~Dflash2() {
++    for (D2Card& d : cards) {
++        cudaSetDevice(d.dev);
++        if (d.graph) cudaGraphExecDestroy((cudaGraphExec_t) d.graph);
++        if (d.side_st) cudaStreamDestroy((cudaStream_t) d.side_st);
++        if (d.ev_fork) cudaEventDestroy((cudaEvent_t) d.ev_fork);
++        if (d.ev_join) cudaEventDestroy((cudaEvent_t) d.ev_join);
++        if (d.ev_b0) cudaEventDestroy((cudaEvent_t) d.ev_b0);
++        if (d.ev_b1) cudaEventDestroy((cudaEvent_t) d.ev_b1);
++        for (void* p : d.allocs) cudaFree(p);
++    }
++    for (void* p : pinned) cudaFreeHost(p);
++}
++
++void Dflash2::sel_row(const Tensor* t, int id, float* out) const {
++    const uint8_t* row = t->data + (size_t) id * t->row_bytes();
++    for (int b = 0; b < D2RANK / 32; ++b) {
++        uint16_t dh;
++        std::memcpy(&dh, row + b * 34, 2);
++        const float d = h2f(dh);
++        for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * (float) (int8_t) row[b * 34 + 2 + j];
++    }
++}
++
++// the ring's bookkeeping: rows [a, b_write) are about to be written, [a, b_real) of them the model's own
++void Dflash2::note_write(int a, int b_real, int b_write) {
++    if (a < lo || a > hi) lo = a;   // nothing older joins up with them
++    hi = b_real;
++    lo = std::max(lo, b_write - D2RING);
++    lo = std::min(lo, hi);
++}
++
++// ---- the Engine's side
++void Engine::d2_attach(Dflash2& d2) {
++    if (!mtp_) throw std::runtime_error("d2_attach: the draft layer first (the drafter reads the model's head through its draft vocabulary)");
++    d2_ = &d2;
++    // the mask token's embedding row, once; the anchor's each block
++    embed_token(d2.mask_token, 0, d2.h_emb + N);
++    d2.lane = -1, d2.lo = d2.hi = 0, d2.win_pos = -1;
++    for (CardBuf* b : cb_)   // a window graph captured without the taps is captured again
++        for (CardBuf::GraphSlot& s : b->win_graphs) s.key.clear();
++    for (int c = 0; c < NCARD; ++c) {
++        D2Card& d = d2.cards[(size_t) c];
++        ck(cudaSetDevice(d.dev), "set");
++        if (!d.logits) d.logits = dnew<float>(d, (size_t) D2BLK * std::max(1, mtp_->cards[(size_t) c].dv1 - mtp_->cards[(size_t) c].dv0));
++    }
++}
++
++// in a window's layers, around layer l's hc read on card c (phase 0 before it, 1 after): the layer's input rows through fc's block for
++// the layer, summed over the layers; after the last of them the rows' k | v go into the rings at the window's positions (b.ctl[0] + t).
++// Rows of drafts that fall are overwritten before anything reads them: the next block writes its own rows there, the next window
++// the model's.
++// Only the rows are copied on the window's stream; the products and the rings' rows run on a stream of their own from the last tap
++// on, beside the layers that follow, and the window's end waits for them (d2_window_join). FNX_DFLASH2_SIDE=0: all of it on the
++// window's stream.
++// FNX_DFLASH2_TAP=0 (an experiment; windows only, the prompt path keeps the mixed rows): the mean of the residual streams, as
++// llama.cpp's hc_stream_mean, instead of the layer's mixed input
++void Engine::d2_window_tap(int l, int c, CardBuf& b, bool apply, int T, int phase) {
++    const int k = d2_->tap_of[l];
++    if (k < 0) return;
++    D2Card& d = d2_->cards[(size_t) c];
++    static const int tap_mode = (int) env_int("FNX_DFLASH2_TAP", 1);
++    static const bool side = env_int("FNX_DFLASH2_SIDE", 1) != 0;
++    if (phase != (tap_mode == 0 ? 0 : 1)) return;
++    float* rows = d.taps + (size_t) k * MAXT * N;
++    if (tap_mode == 0) d2_tap_rows(b.R, apply ? b.bo_f : nullptr, b.inj_f, T, rows, b.st);
++    else if (side) ck(cudaMemcpyAsync(rows, b.mixed, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, b.st), "dflash2: rows");
++    else rows = b.mixed;
++    if (!side) {
++        d2_fc(d, d.fck[k], rows, T, k > 0, b.st);
++        if (k == D2TAPS - 1) d2_ingest(*d2_, d, d.cx, T, b.ctl, b.st);
++        return;
++    }
++    if (k < D2TAPS - 1) return;
++    ck(cudaEventRecord((cudaEvent_t) d.ev_fork, b.st), "dflash2: fork");
++    ck(cudaStreamWaitEvent((cudaStream_t) d.side_st, (cudaEvent_t) d.ev_fork, 0), "dflash2: fork wait");
++    for (int j = 0; j < D2TAPS; ++j) d2_fc(d, d.fck[j], d.taps + (size_t) j * MAXT * N, T, j > 0, d.side_st);
++    d2_ingest(*d2_, d, d.cx, T, b.ctl, d.side_st);
++    ck(cudaEventRecord((cudaEvent_t) d.ev_join, (cudaStream_t) d.side_st), "dflash2: join");
++    d.forked = true;
++}
++void Engine::d2_window_join(int c, CardBuf& b) {
++    D2Card& d = d2_->cards[(size_t) c];
++    if (!d.forked) return;
++    d.forked = false;
++    ck(cudaStreamWaitEvent(b.st, (cudaEvent_t) d.ev_join, 0), "dflash2: join wait");
++}
++
++// a window of T rows at pos0 is about to run on the current lane (verify): its rows go into the ring
++void Engine::d2_note_window(int pos0, int T) {
++    Dflash2& d2 = *d2_;
++    if (d2.lane != cur_) d2.lane = cur_, d2.lo = d2.hi = pos0;
++    d2.note_write(pos0, pos0, pos0 + T);
++    d2.win_pos = pos0, d2.win_T = T;
++    d2.last_pos = pos0, d2.last_T = T;
++}
++void Engine::d2_note_commit(int n) {
++    Dflash2& d2 = *d2_;
++    if (d2.win_pos < 0) return;
++    d2.hi = d2.win_pos + n;
++    d2.win_pos = -1;
++}
++void Engine::d2_invalidate() {
++    if (!d2_) return;
++    d2_->lane = -1, d2_->lo = d2_->hi = 0, d2_->win_pos = -1;
++}
++void Engine::d2_rewind(int pos) {
++    Dflash2& d2 = *d2_;
++    if (pos < 0 || d2.lane != cur_) return d2_invalidate();
++    d2.win_pos = -1;
++    if (pos < d2.lo) d2.lo = d2.hi = pos;
++    else d2.hi = std::min(d2.hi, pos);
++}
++
++// the block pass of one card (captured as a graph): the block's rows from emb, the layers, the output norm, this card's part of the
++// head and its top D2K a row, card 0 also the selector's gate
++void Engine::d2_enqueue(int c, void* stream, const std::function<void(const char*, int, const float*, size_t)>* dbg) {
++    Dflash2& d2 = *d2_;
++    const D2Card& d = d2.cards[(size_t) c];
++    const MtpCard& mc = mtp_->cards[(size_t) c];
++    cudaStream_t st = (cudaStream_t) stream;
++    const int R = D2BLK;
++    const float eps = d2.eps, base = d2.rope_base;
++    const dim3 cg(grid(N), R);
++    const auto see = [&](const char* name, int il, const float* p, size_t n) {   // FNX_DFLASH2_DUMP: a stage's values (an eager pass)
++        if (dbg) (*dbg)(name, il, p, n);
++    };
++    // The block's products run on the engine's own Q8_0 kernels, the input rows as q8_1 (q8s_gemv: tuned for windows of rows on these
++    // cards; the drafter's float kernel is bound by its 8 multiply-adds a weight): the block is 2.96 ms instead of 3.69, and as
++    // many of its drafts stand. FNX_DFLASH2_Q8=1: only the large ones (q | k | v, the output projection, gate | up, down),
++    // 0: every product by the float kernel
++    static const int q8 = (int) env_int("FNX_DFLASH2_Q8", 2);
++    const auto mm = [&](const D2Mat& m, const float* x, float* y, int ldy, bool big) {   // x: [R][m.cols]
++        if (q8 >= 2 || (q8 == 1 && big)) {
++            quantize_q8_1(x, d.xq, m.cols, R, st);
++            q8s_gemv(m.s, m.rows, m.cols, d.xq, y, ldy, R, st);
++        } else {
++            gemv(m, x, m.cols, y, ldy, R, d.gpart, st);
++        }
++    };
++    k_d2_block_in<<<grid((size_t) R * N), 256, 0, st>>>(d.emb, d.x, R);
++    for (int il = 0; il < D2L; ++il) {
++        k_d2_rms<<<R, 256, 0, st>>>(d.x, d.anorm[il], d.xn, eps);
++        see("xn", il, d.xn, (size_t) R * N);
++        mm(d.aproj[il], d.xn, d.dyn, D2DYN, false);
++        see("dyn", il, d.dyn, (size_t) R * D2DYN);
++        k_d2_conv<<<cg, 256, 0, st>>>(d.xn, d.dyn, d.abase[il], 0, d.c, 0);
++        see("c", il, d.c, (size_t) R * N);
++        mm(d.qkv[il], d.c, d.qkvb, D2QKV, true);
++        see("qkv", il, d.qkvb, (size_t) R * D2QKV);
++        k_d2_headrope<<<dim3(D2H, R), D2HD, 0, st>>>(d.qkvb, D2QKV, d.qn[il], eps, d.ctl, base);
++        see("qrope", il, d.qkvb, (size_t) R * D2QKV);
++        k_d2_kvstore<<<dim3(D2KVH, R), D2HD, 0, st>>>(d.qkvb + D2Q, D2QKV, d.kn_all + (size_t) il * D2HD, eps, d.ctl, base,
++                                                    (__half*) d.kc + (size_t) il * D2RING * D2KVD, (__half*) d.vc + (size_t) il * D2RING * D2KVD);
++        k_d2_attn<<<dim3(D2NP, D2KVH * 2), 256, 0, st>>>(d.qkvb, D2QKV, (const __half*) d.kc + (size_t) il * D2RING * D2KVD,
++                                                        (const __half*) d.vc + (size_t) il * D2RING * D2KVD, d.ctl, R, d.part);
++        k_d2_comb<<<dim3(D2H, R), D2HD, 0, st>>>(d.part, d.ao);
++        see("ao", il, d.ao, (size_t) R * D2Q);
++        mm(d.wo[il], d.ao, d.o, N, true);
++        see("o", il, d.o, (size_t) R * N);
++        k_d2_conv<<<cg, 256, 0, st>>>(d.o, d.dyn, d.abase[il], 1, d.x, 1);
++        see("xa", il, d.x, (size_t) R * N);
++        k_d2_rms<<<R, 256, 0, st>>>(d.x, d.fnorm[il], d.xn, eps);
++        mm(d.mproj[il], d.xn, d.dyn, D2DYN, false);
++        k_d2_conv<<<cg, 256, 0, st>>>(d.xn, d.dyn, d.mbase[il], 0, d.c, 0);
++        see("c2", il, d.c, (size_t) R * N);
++        mm(d.gu[il], d.c, d.gub, 2 * D2FF, true);
++        see("gu", il, d.gub, (size_t) R * 2 * D2FF);
++        k_d2_swiglu<<<grid((size_t) R * D2FF), 256, 0, st>>>(d.gub, d.h, R);
++        see("h", il, d.h, (size_t) R * D2FF);
++        mm(d.down[il], d.h, d.o, N, true);
++        see("o2", il, d.o, (size_t) R * N);
++        k_d2_conv<<<cg, 256, 0, st>>>(d.o, d.dyn, d.mbase[il], 1, d.x, 1);
++        see("x", il, d.x, (size_t) R * N);
++    }
++    // rows 1 .. R - 1: the output norm, the head over this card's part of the draft vocabulary, the top D2K a row
++    k_d2_rms<<<R - 1, 256, 0, st>>>(d.x + N, d.onorm, d.hid, eps);
++    const int nv = mc.dv1 - mc.dv0;
++    if (nv > 0) {
++        quantize_q8_1(d.hid, d.hq, N, R - 1, st);
++        const DW& W = mc.head;   // as Engine::dense, on this stream and into the drafter's own rows
++        if (W.s.q) q8s_gemv(W.s, W.n_out, W.n_in, d.hq, d.logits, W.n_out, R - 1, st);
++        else throw std::runtime_error("dflash2: the draft head is not in the split layout");
++        const int span = (nv + D2TS - 1) / D2TS;
++        k_d2_top16<<<dim3(R - 1, D2TS), 128, 0, st>>>(d.logits, nullptr, nv, nv, span, d.tv1, d.ti1);
++        k_d2_top16<<<dim3(R - 1, 1), 128, 0, st>>>(d.tv1, d.ti1, D2TS * D2K, D2TS * D2K, D2TS * D2K, d.tv, d.ti);
++    }
++    if (c == 0) gemv(d.selh, d.hid, N, d.gout, D2RANK, R - 1, d.gpart, st);
++}
++
++// the block for the anchor (the token the next window starts with, at position P = pos()) on every card: afterwards d2_row() gives
++// each row's candidates. False when the drafter's context does not reach P (nothing ran). The block runs on the cards' drafter
++// streams: d2_block_start() only queues it there (the block's graph, captured at its first use), d2_block_wait() fetches it
++bool Engine::d2_block_start(int anchor) {
++    if (!d2_ready()) return false;
++    Dflash2& d2 = *d2_;
++    const int P = pos_;
++    if (P + D2BLK > max_ctx_ || !lanes_[(size_t) cur_].images.empty() || anchor < 0 || anchor >= m_.vocab) return false;
++    d2.t_start = std::chrono::steady_clock::now();
++    d2.anchor = anchor;
++    embed_token(anchor, P, d2.h_emb);
++    d2.h_ctl[0] = P, d2.h_ctl[1] = d2.lo;
++    d2.note_write(P, P, P + D2BLK);   // the block's own rows
++    for (int c = 0; c < NCARD; ++c) {
++        D2Card& d = d2.cards[(size_t) c];
++        ck(cudaSetDevice(cb_[c]->dev), "set");
++        cudaStream_t st = (cudaStream_t) d.side_st;
++        if (!d.graph) {
++            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed), "dflash2: begin capture");
++            d2_enqueue(c, st);
++            cudaGraph_t g;
++            ck(cudaStreamEndCapture(st, &g), "dflash2: end capture");
++            cudaGraphExec_t ex;
++            ck(cudaGraphInstantiate(&ex, g, 0), "dflash2: graph");
++            ck(cudaGraphDestroy(g), "dflash2: graph");
++            d.graph = ex;
++        }
++        ck(cudaMemcpyAsync(d.emb, d2.h_emb, (size_t) 2 * N * 4, cudaMemcpyHostToDevice, st), "dflash2: embeddings");
++        ck(cudaMemcpyAsync(d.ctl, d2.h_ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, st), "dflash2: ctl");
++        ck(cudaEventRecord((cudaEvent_t) d.ev_b0, st), "event");
++        ck(cudaGraphLaunch((cudaGraphExec_t) d.graph, st), "dflash2: graph launch");
++        ck(cudaEventRecord((cudaEvent_t) d.ev_b1, st), "event");
++        ck(cudaMemcpyAsync(d2.h_tv + (size_t) c * D2BLK * D2K, d.tv, (size_t) (D2BLK - 1) * D2K * 4, cudaMemcpyDeviceToHost, st), "dflash2: top v");
++        ck(cudaMemcpyAsync(d2.h_ti + (size_t) c * D2BLK * D2K, d.ti, (size_t) (D2BLK - 1) * D2K * 4, cudaMemcpyDeviceToHost, st), "dflash2: top i");
++        if (c == 0) ck(cudaMemcpyAsync(d2.h_gate, d.gout, (size_t) (D2BLK - 1) * D2RANK * 4, cudaMemcpyDeviceToHost, st), "dflash2: gate");
++    }
++    d2.pending = true;
++    ++d2.n_started;
++    return true;
++}
++
++bool Engine::d2_block_wait() {
++    Dflash2& d2 = *d2_;
++    if (!d2.pending) return false;
++    d2.pending = false;
++    const int P = d2.h_ctl[0], anchor = d2.anchor;
++    const auto t0 = std::chrono::steady_clock::now();
++    float gpu_ms = 0.f;
++    for (int c = 0; c < NCARD; ++c) {
++        const D2Card& d = d2.cards[(size_t) c];
++        ck(cudaSetDevice(cb_[c]->dev), "set");
++        ck(cudaStreamSynchronize((cudaStream_t) d.side_st), "dflash2: sync");
++        float ms = 0.f;
++        ck(cudaEventElapsedTime(&ms, (cudaEvent_t) d.ev_b0, (cudaEvent_t) d.ev_b1), "event time");
++        gpu_ms = std::max(gpu_ms, ms);
++    }
++    const auto t1 = std::chrono::steady_clock::now();
++    last_draft_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
++    last_draft_gpu_ms = gpu_ms;
++    ++d2.n_blocks, d2.block_ms += std::chrono::duration<double, std::milli>(t1 - d2.t_start).count(), d2.gpu_ms += gpu_ms;
++    // FNX_DFLASH2_DUMP=<dir> (checking, engine-q35/d2_ref.py): the process's FNX_DFLASH2_DUMP_AT-th block (default 3) as card 0 has it: its
++    // inputs (the embedding rows, the rings), its residual and hidden rows, the selector's gate, the last window's fc sums
++    static const char* dump = std::getenv("FNX_DFLASH2_DUMP");
++    static const long dump_at = (long) env_int("FNX_DFLASH2_DUMP_AT", 3);
++    if (dump && dump[0] && d2.n_blocks == dump_at) {
++        const D2Card& d = d2.cards[0];
++        ck(cudaSetDevice(d.dev), "set");
++        const auto put = [&](const char* name, const void* dev, const void* host, size_t bytes) {
++            std::vector<char> buf(bytes);
++            if (dev) ck(cudaMemcpy(buf.data(), dev, bytes, cudaMemcpyDeviceToHost), "dflash2: dump");
++            else std::memcpy(buf.data(), host, bytes);
++            std::FILE* f = std::fopen((std::string(dump) + "/" + name).c_str(), "wb");
++            if (!f || std::fwrite(buf.data(), 1, bytes, f) != bytes) std::fprintf(stderr, "dflash2: cannot write %s/%s\n", dump, name);
++            if (f) std::fclose(f);
++        };
++        {   // the block again, eagerly, each stage's values to L<layer>.<stage>.bin
++            const std::function<void(const char*, int, const float*, size_t)> dbg = [&](const char* name, int il, const float* p, size_t n) {
++                ck(cudaStreamSynchronize((cudaStream_t) d.side_st), "dflash2: dump sync");
++                put(("L" + std::to_string(il) + "." + name + ".bin").c_str(), p, nullptr, n * 4);
++            };
++            d2_enqueue(0, d.side_st, &dbg);
++            ck(cudaStreamSynchronize((cudaStream_t) d.side_st), "dflash2: dump sync");
++        }
++        put("emb.bin", nullptr, d2.h_emb, (size_t) 2 * N * 4);
++        put("kc.bin", d.kc, nullptr, (size_t) D2L * D2RING * D2KVD * 2);
++        put("vc.bin", d.vc, nullptr, (size_t) D2L * D2RING * D2KVD * 2);
++        put("x.bin", d.x, nullptr, (size_t) D2BLK * N * 4);
++        put("hid.bin", d.hid, nullptr, (size_t) (D2BLK - 1) * N * 4);
++        put("gate.bin", nullptr, d2.h_gate, (size_t) (D2BLK - 1) * D2RANK * 4);
++        put("cx.bin", d.cx, nullptr, (size_t) MAXT * N * 4);
++        put("tv.bin", nullptr, d2.h_tv, (size_t) NCARD * D2BLK * D2K * 4);
++        put("ti.bin", nullptr, d2.h_ti, (size_t) NCARD * D2BLK * D2K * 4);
++        std::FILE* f = std::fopen((std::string(dump) + "/meta.txt").c_str(), "w");
++        if (f) {
++            std::fprintf(f, "P %d\nlo %d\nanchor %d\nmask %d\nwin_pos %d\nwin_T %d\ndv0 %d\ndv1 %d\nncard %d\n", P, d2.h_ctl[1], anchor, d2.mask_token,
++                         d2.last_pos, d2.last_T, mtp_->cards[0].dv0, mtp_->cards[0].dv1, NCARD);
++            std::fclose(f);
++        }
++        std::fprintf(stderr, "dflash2: block %ld (position %d) dumped to %s\n", d2.n_blocks, P, dump);
++    }
++    // FNX_DFLASH2_PROF=1 (measuring): the process's 60th block again on card 0, eagerly with a sync after every stage: where a
++    // block's time goes (each stage's launches and its wait included; the graph's own run is the "cards" time of d2_stats)
++    static const bool prof = env_int("FNX_DFLASH2_PROF", 0) != 0;
++    if (prof && d2.n_blocks == 60) {
++        const D2Card& d = d2.cards[0];
++        ck(cudaSetDevice(d.dev), "set");
++        std::vector<std::pair<std::string, double>> acc;
++        auto tp = std::chrono::steady_clock::now();
++        const auto mark = [&](const char* name) {
++            ck(cudaStreamSynchronize((cudaStream_t) d.side_st), "dflash2: prof sync");
++            const auto t = std::chrono::steady_clock::now();
++            const double ms = std::chrono::duration<double, std::milli>(t - tp).count();
++            tp = t;
++            for (auto& a : acc)
++                if (a.first == name) { a.second += ms; return; }
++            acc.emplace_back(name, ms);
++        };
++        const std::function<void(const char*, int, const float*, size_t)> dbg = [&](const char* name, int, const float*, size_t) { mark(name); };
++        d2_enqueue(0, d.side_st, &dbg);
++        mark("head");
++        double tot = 0.0;
++        for (const auto& a : acc) tot += a.second;
++        std::fprintf(stderr, "dflash2 prof (eager, a sync a stage), %.2f ms:", tot);
++        for (const auto& a : acc) std::fprintf(stderr, " %s %.3f", a.first.c_str(), a.second);
++        std::fprintf(stderr, "\n");
++    }
++    return true;
++}
++
++bool Engine::d2_block(int anchor) {
++    if (!d2_block_start(anchor)) return false;
++    d2_block_wait();
++    last_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - d2_->t_start).count();
++    return true;
++}
++
++// after d2_block(): draft e's candidates (e = 0: the token after the anchor) given the token before it (the anchor, then the drafts
++// chosen so far), as (score, token), the best first: the cards' top D2K of the block's row e + 1 merged, score = logit + <A[prev] *
++// gate, B[candidate]> (the selector). Their softmax is the drafter's distribution over them
++std::vector<std::pair<float, int>> Engine::d2_row(int e, int prev) const {
++    std::vector<std::pair<float, int>> out;
++    const Dflash2& d2 = *d2_;
++    if (e < 0 || e >= D2BLK - 1 || prev < 0 || prev >= m_.vocab) return out;
++    float A[D2RANK], B[D2RANK];
++    d2.sel_row(d2.sel_prev, prev, A);
++    const float* gv = d2.h_gate + (size_t) e * D2RANK;
++    for (int r = 0; r < D2RANK; ++r) A[r] *= gv[r];
++    int at[NCARD] = {};
++    while ((int) out.size() < D2K) {   // the cards' lists merged (each sorted: values down)
++        int best = -1;
++        float bv = 0.f;
++        for (int c = 0; c < NCARD; ++c) {
++            if (at[c] >= D2K || mtp_->cards[(size_t) c].dv1 <= mtp_->cards[(size_t) c].dv0) continue;
++            if (d2.h_ti[((size_t) c * D2BLK + e) * D2K + at[c]] < 0) { at[c] = D2K; continue; }
++            const float v = d2.h_tv[((size_t) c * D2BLK + e) * D2K + at[c]];
++            if (best < 0 || v > bv) best = c, bv = v;
++        }
++        if (best < 0) break;
++        const int i = d2.h_ti[((size_t) best * D2BLK + e) * D2K + at[best]++];
++        const int di = mtp_->cards[(size_t) best].dv0 + i;
++        if (di < 0 || di >= (int) mtp_->vocab.size()) continue;
++        const int tok = mtp_->vocab[(size_t) di];
++        d2.sel_row(d2.sel_next, tok, B);
++        float a = 0.0f;
++        for (int r = 0; r < D2RANK; ++r) a += A[r] * B[r];
++        const float sc = bv + a;
++        if (std::isfinite(sc)) out.emplace_back(sc, tok);
++    }
++    std::sort(out.begin(), out.end(), [](const std::pair<float, int>& x, const std::pair<float, int>& y) {
++        return x.first > y.first || (x.first == y.first && x.second < y.second);
++    });
++    return out;
++}
++
++bool Engine::d2_ready() const { return d2_ && d2_->lane == cur_ && d2_->hi == pos_; }
++
++std::string Engine::d2_stats() const {
++    if (!d2_ || d2_->n_blocks == 0) return "";
++    char buf[200];
++    std::snprintf(buf, sizeof buf, "dflash2: %ld blocks used of %ld started, %.2f ms from start to fetched (cards %.2f ms)", d2_->n_blocks, d2_->n_started,
++                  d2_->block_ms / (double) d2_->n_blocks, d2_->gpu_ms / (double) d2_->n_blocks);
++    return buf;
++}
++
++}  // namespace fnx
++
++#endif   // FNX_35B
+diff --git a/engine/src/dflash2.hpp b/engine/src/dflash2.hpp
+new file mode 100644
+index 0000000..816c989
+--- /dev/null
++++ b/engine/src/dflash2.hpp
+@@ -0,0 +1,127 @@
++// dflash2.hpp - the DFlash 2 drafter for Qwen4-35B-A3B (RadixArk/Qwen4-35B-A3B-Dflash2; a GGUF of it: foobarbif's
++// dflash2-Qwen4-35B-A3B-Q8_0.gguf) beside the MTP layer: FNX_DFLASH2=<its gguf>. A block pass drafts up to D2BLK - 1 tokens at once
++// from the model's own layer inputs; every draft is checked by the model as an MTP draft is, so the output does not change.
++//
++// After llama.cpp's dflash.cpp / dflash2.cpp graphs and Megla's port of the Inkling 2 Mini drafter (engine-inkling2/src/
++// ink2_dflash2.cuh). Qwen4's drafter: 5 layers of N = 2048, 16 query heads of 128 on 2 KV heads, FFN 6144, NeoX RoPE (the file's
++// base), RMS norms, a two-tap grouped dynamic convolution around the attention and the FFN, causal attention in a window of 2048.
++//  - context: the mixed input of the model's layers 20, 24, 28, 32, 36 (what each layer's hyper-connection read hands its mixer),
++//    5 x N through fc and a norm, then every layer's k and v projections into a ring of D2RING positions. llama.cpp (qwen4exp.cpp,
++//    hc_stream_mean) feeds it the mean of the four residual streams there instead: with that the drafter's first draft stood
++//    63 % of the time here against 71 %, and six answers took 1,055 rounds of 7 drafts against 823. SGLang, where the drafter is
++//    served, captures the rows read here (sgl-project/sglang#55182), and ggml-org/llama.cpp#33695 changes llama.cpp to them;
++//  - a block: the last checked token and D2BLK - 1 mask tokens at positions P .. P + D2BLK - 1 (the model's embedding rows as they
++//    are), 5 layers (their products on the engine's Q8_0 kernels, the input rows as q8_1), the output norm, the model's head (the
++//    draft vocabulary's rows, as the MTP layer's head) and its top D2K a row; one graph a card, about 3 ms;
++//  - the selector: score[c] = logit[c] + <A[prev] * gate, B[cand c]> over the top D2K, gate = selector_hidden . hidden; the host
++//    walks it (the best of each row, the one before it as prev) and stops under a floor of the best one's share.
++// The whole drafter is on every card (both compute the block, each its part of the head).
++#pragma once
++
++#include "model.hpp"
++
++#if FNX_35B
++
++#include <chrono>
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace fnx {
++
++constexpr int D2L = 5, D2HD = 128, D2H = 16, D2KVH = 2, D2QPK = D2H / D2KVH, D2Q = D2H * D2HD, D2KVD = D2KVH * D2HD, D2FF = 6144;
++constexpr int D2TAPS = 5, D2G = 16, D2NG = N / D2G, D2DYN = 4 * D2NG, D2K = 16, D2RANK = 256, D2BLK = 8;
++constexpr int D2WIN = 2048, D2RING = 2560, D2KC = 32;   // the window; ring rows (the window, a block, a window's rows); keys a part
++constexpr int D2NP = (D2WIN + D2BLK + D2KC - 1) / D2KC; // the attention's parts
++constexpr int D2TS = 32;                                // the top-16's first pass: parts of a row
++constexpr int D2QKV = D2Q + 2 * D2KVD;                  // a layer's q | k | v rows
++static_assert(N == 2048 && D2Q == N && D2QPK == 8 && D2DYN == 512, "dflash2: Qwen4-35B-A3B's drafter");
++
++struct D2Mat {
++    Q8S s;
++    int rows = 0, cols = 0;
++};
++
++// one card's copy: the weights (Q8_0 in the split layout, as the file has them), the rings and the buffers
++struct D2Card {
++    int dev = 0;
++    D2Mat fck[D2TAPS];            // fc's five N-column blocks, [N][N] each (a tap's product on its own)
++    D2Mat kv_all;                 // every layer's k | v rows: [D2L][2 * D2KVD][N] (the context's projections in one product)
++    D2Mat qkv[D2L];               // [D2QKV][N]
++    D2Mat wo[D2L], gu[D2L], down[D2L], aproj[D2L], mproj[D2L], selh;   // gu: gate | up, [2 * D2FF][N]
++    float *hnorm = nullptr, *onorm = nullptr, *anorm[D2L] = {}, *fnorm[D2L] = {}, *qn[D2L] = {}, *kn_all = nullptr, *abase[D2L] = {},
++          *mbase[D2L] = {};
++    uint16_t *kc = nullptr, *vc = nullptr;   // [D2L][D2RING][D2KVD] f16
++    // a window's rows (the context of what the model just read)
++    float *cx = nullptr, *xin = nullptr, *kvb = nullptr;   // [MAXT][N], [MAXT][N], [MAXT][D2L * 2 * D2KVD]
++    // the block
++    float *emb = nullptr, *x = nullptr, *xn = nullptr, *c = nullptr, *dyn = nullptr, *qkvb = nullptr, *ao = nullptr, *o = nullptr,
++          *t1 = nullptr, *gub = nullptr, *h = nullptr, *part = nullptr, *hid = nullptr, *gout = nullptr, *tv1 = nullptr, *tv = nullptr;
++    int *ti1 = nullptr, *ti = nullptr, *ctl = nullptr;   // ctl: {P, the oldest position the ring holds}
++    void* hq = nullptr;                                  // the block's hidden rows as q8_1 (the head's input)
++    void* xq = nullptr;                                  // FNX_DFLASH2_Q8: a product's input rows as q8_1, [D2BLK][up to D2FF]
++    float* logits = nullptr;                             // this card's part of the head over them, [D2BLK][its draft vocabulary]
++    void *ev_b0 = nullptr, *ev_b1 = nullptr;             // the block's start and end on side_st
++    float* gpart = nullptr;       // the products' column chunks before their sum
++    // FNX_DFLASH2_SIDE: a window's taps [D2TAPS][MAXT][N], their products and the rings' rows on a stream beside the layers after the last tap
++    float* taps = nullptr;
++    void *side_st = nullptr, *ev_fork = nullptr, *ev_join = nullptr;
++    bool forked = false;          // the window being enqueued has work on side_st to join
++    // the prompt path: fc's sums of the rows the ring will keep, [D2RING][N], and its groups' first positions
++    float *pcx = nullptr, *ptmp = nullptr;   // ptmp [D2WIN][N]: a tap's product before it is added
++    uint16_t* ph16 = nullptr;                // [D2WIN][N] f16: a tap's rows for the prompt path's product
++    int* ppos = nullptr;
++    void* graph = nullptr;        // cudaGraphExec_t: the block pass
++    std::vector<void*> allocs;
++};
++
++struct Dflash2 {
++    std::vector<D2Card> cards;    // one per Model card
++    Gguf g;                       // stays mapped: the selector's tables are read from it
++    const Tensor *sel_prev = nullptr, *sel_next = nullptr;   // [vocab][D2RANK] Q8_0
++    int taps[D2TAPS] = {};        // the model's layers whose inputs are read
++    int tap_of[NL] = {};          // layer -> tap index, or -1
++    int mask_token = 0;
++    float eps = 1e-6f, rope_base = 1e7f;
++    // host state
++    float *h_tv = nullptr, *h_gate = nullptr, *h_emb = nullptr;   // pinned: [NCARD][D2BLK][D2K], [D2BLK][D2RANK], [2][N]
++    int *h_ti = nullptr, *h_ctl = nullptr, *h_pos = nullptr;
++    float* h_pcx = nullptr;       // pinned [D2RING][N]: a card's prompt rows on their way to the other
++    std::vector<void*> pinned;
++    // the ring: positions [lo, hi) hold the model's rows of the lane the ring follows (lane < 0: nothing)
++    int lane = -1, lo = 0, hi = 0;
++    int win_pos = -1, win_T = 0;  // the window that is not committed yet
++    int last_pos = -1, last_T = 0;   // the last window (FNX_DFLASH2_DUMP)
++    // the prompt path's rows: positions [pf_from, pf_to) summed so far per card as [first, last) of each
++    int pf_from = -1, pf_to = -1;
++    std::vector<std::pair<int, int>> pf_have[NCARD];
++    // a block started on the cards' side streams and not waited for yet (d2_block_start / d2_block_wait)
++    bool pending = false;
++    int anchor = -1;
++    std::chrono::steady_clock::time_point t_start;
++    // counters (FNX_DFLASH2_STATS)
++    long n_blocks = 0, n_drafts = 0, n_started = 0;
++    double block_ms = 0.0, gpu_ms = 0.0;
++    Dflash2(const Model& m, const std::string& gguf);
++    ~Dflash2();
++    Dflash2(const Dflash2&) = delete;
++    Dflash2& operator=(const Dflash2&) = delete;
++    // row id of the selector's predecessor / successor table as D2RANK floats
++    void sel_row(const Tensor* t, int id, float* out) const;
++    // the ring's bookkeeping: rows [a, b_write) are about to be written, [a, b_real) of them the model's own
++    void note_write(int a, int b_real, int b_write);
++};
++
++// kernels' host wrappers (dflash2.cu), for engine.cu and prefill.cu; st: the card's stream
++// d.cx[t] (+)= fck . taps[t] for T <= MAXT rows of a layer's input
++void d2_fc(const D2Card& d, const D2Mat& fck, const float* taps, int T, bool add, void* st);
++// FNX_DFLASH2_TAP=0 (an experiment): the mean of the HC streams of T rows as the layer's hc read sees them (R, and bo still to be
++// added with inj), into out [T][N]
++void d2_tap_rows(const float* R, const float* bo, const float* inj, int T, float* out, void* st);
++void d2_acc(float* y, const float* x, size_t n, bool add, void* st);
++// T <= MAXT rows of fc sums -> the rings: xin = rms(cx) * hnorm, every layer's k | v, K = rope(rms_head(k) * k_norm) and V at *pos0 + t
++void d2_ingest(const Dflash2& d2, const D2Card& d, const float* cx, int T, const int* pos0, void* st);
++
++}  // namespace fnx
++
++#endif   // FNX_35B
+diff --git a/engine/src/engine.cu b/engine/src/engine.cu
+index da7ca94..74919ad 100644
+--- a/engine/src/engine.cu
++++ b/engine/src/engine.cu
+@@ -1908,8 +1908,14 @@ void Engine::enqueue(int T, bool dumps) {
+                 cvec_apply(b.R, b.cvec + (size_t) (l - 1) * N, cvec_.s[(size_t) (l - 1)], cvec_.add, T, b.st);
+                 apply = false;
+             }
++#if FNX_35B
++            if (d2_ && !dumps) d2_window_tap(l, c, b, apply, T, 0);   // (FNX_DFLASH2_TAP=0, an experiment: the residual streams' mean)
++#endif
+             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
++#if FNX_35B
++            if (d2_ && !dumps) d2_window_tap(l, c, b, apply, T, 1);   // the DFlash 2 drafter's context: this layer's mixed input rows
++#endif
+             if (!is_attn(l)) {
+                 prof_mark(b, PK_QKVZ);
+                 const int nv = w.nv(), ch = w.conv_ch();
+@@ -1953,6 +1959,9 @@ void Engine::enqueue(int T, bool dumps) {
+         dense(w.out, b.xq, b.head_logits, b, T);
+         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+         prof_mark(b, PK_HEAD);
++#if FNX_35B
++        if (d2_ && !dumps) d2_window_join(c, b);   // FNX_DFLASH2_SIDE: the drafter's rows of this window, beside the last layers
++#endif
+     });
+     prof_begin(0);
+     dd("result_norm", -1, cb_[0]->mixed, N);
+diff --git a/engine/src/engine.hpp b/engine/src/engine.hpp
+index 4c7f18e..9624613 100644
+--- a/engine/src/engine.hpp
++++ b/engine/src/engine.hpp
+@@ -24,6 +24,7 @@ struct Refused : std::runtime_error {
+ };
+ 
+ struct CardBuf;
++struct Dflash2;   // dflash2.hpp (Qwen4-35B-A3B)
+ struct CardPool;
+ 
+ // FNX_BATCH_DRAFTS: what a batched window carries besides each lane's next token: nothing (0: one row a lane,
+@@ -119,6 +120,18 @@ public:
+     std::vector<std::pair<float, int>> last_draft_cands;
+     double last_draft_ms = 0.0;       // wall time of the last draft()
+     double last_draft_gpu_ms = 0.0;   // its graph's GPU time (the slowest card)
++#if FNX_35B
++    // the DFlash 2 drafter (dflash2.hpp) beside the draft layer: make the Dflash2 before this Engine (as the Mtp: the arena is sized
++    // from the VRAM left), attach it after mtp_attach and before any window. Every single-lane window's rows then go into its context
++    void d2_attach(Dflash2& d2);
++    bool d2_ready() const;   // its context reaches the current lane's next position: d2_block() can run
++    // the block for `anchor`, the token the next window starts with (false: nothing ran); then draft e's candidates (e = 0 .. 6) given
++    // the token before it, as (score, token), the best first: their softmax is the drafter's distribution over them. A draft is
++    // checked by the model as any other. last_draft_ms / last_draft_gpu_ms as draft()
++    bool d2_block(int anchor);
++    std::vector<std::pair<float, int>> d2_row(int e, int prev) const;
++    std::string d2_stats() const;
++#endif
+     // lanes: sequences held on the engine at once. Lane 0 exists from the start; add_lane() makes another, its
+     // recurrent states, histories and rings taken from the K/V pool (~26 pages, ~5k positions of capacity). Every
+     // single-sequence call (window, verify, commit, prefill, draft, the states, reset, pos, history) acts on the
+@@ -370,6 +383,21 @@ private:
+     void mtp_enqueue(int T);
+     void mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T);
+     const Mtp* mtp_ = nullptr;
++#if FNX_35B
++    Dflash2* d2_ = nullptr;
++    void d2_window_tap(int l, int c, CardBuf& b, bool apply, int T, int phase);
++    void d2_window_join(int c, CardBuf& b);
++    void d2_note_window(int pos0, int T);
++    void d2_note_commit(int n);
++    void d2_invalidate();
++    void d2_rewind(int pos);   // the lane goes back to its first pos rows (-1: to another sequence)
++    void d2_enqueue(int c, void* st, const std::function<void(const char*, int, const float*, size_t)>* dbg = nullptr);
++    bool d2_block_start(int anchor);   // d2_block()'s two halves: queued on the cards' drafter streams, then fetched
++    bool d2_block_wait();
++    void d2_pf_begin(int n_tokens);
++    void d2_pf_tap(int c, Pf& p, int l, const float* mixed, int pos_first, int nrows, void* st);
++    void d2_pf_finish();
++#endif
+     std::vector<Pf*> pf_;
+     // FNX_PF_RCCL (AMD, hip/rccl.h): the prompt's chunk sums through RCCL, loaded at run time; rccl_ holds the library and the communicators (null: the host exchange)
+     std::shared_ptr<void> rccl_;
+diff --git a/engine/src/engine_common.cu b/engine/src/engine_common.cu
+index 6c33355..a8e2b90 100644
+--- a/engine/src/engine_common.cu
++++ b/engine/src/engine_common.cu
+@@ -662,6 +662,10 @@ void Engine::load_state(const SeqState& s) {
+     if (!s.kv && (history_.size() < s.tokens.size() || !std::equal(s.tokens.begin(), s.tokens.end(), history_.begin())))
+         throw std::runtime_error("load_state: a checkpoint of another sequence (the engine does not hold its K/V)");
+     const int pos = (int) s.tokens.size();
++#if FNX_35B
++    if (d2_)   // the drafter's context: kept up to pos when the state is an earlier point of what the lane holds
++        d2_rewind(history_.size() >= s.tokens.size() && std::equal(s.tokens.begin(), s.tokens.end(), history_.begin()) ? pos : -1);
++#endif
+     if (s.kv) ensure_pages(pos);
+     const unsigned half = (tag_ + 1u) & 1u;
+     std::vector<std::vector<std::pair<char*, size_t>>> pieces(NCARD);
+@@ -690,6 +694,9 @@ void Engine::load_state(const SeqState& s) {
+ 
+ void Engine::reset() {
+     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("reset: a window is not committed");
++#if FNX_35B
++    if (d2_) d2_invalidate();
++#endif
+     for (int c = 0; c < NCARD; ++c) {
+         CardBuf& b = *cb_[c];
+         const CardW& w = m_.cards[c];
+@@ -712,6 +719,9 @@ void Engine::commit(int n) {
+     const int T = (int) pending_.size();
+     if (T == 0) throw std::runtime_error("commit: no window to commit");
+     if (n < 1 || n > T) throw std::runtime_error("commit: keep 1..T rows");
++#if FNX_35B
++    if (d2_) d2_note_commit(n);
++#endif
+     if (n < T) {
+         // the window read history parity tag & 1 and wrote the other: that one becomes the kept count's history. The
+         // kept row's states and histories in one copy_many per card (Flash-Next's as cudaMemcpyAsync calls: 73 a card,
+@@ -942,6 +952,9 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
+     if (pos_ + T > max_ctx_) throw std::runtime_error("window: context full");
+     arena_churn();
+     ensure_pages(pos_ + T);
++#if FNX_35B
++    if (d2_) d2_note_window(pos_, T);
++#endif
+     const auto t0 = std::chrono::steady_clock::now();
+     if (!h_.R0) {
+         h_.R0 = halloc<float>((size_t) MAXT * ROW_W);
+diff --git a/engine/src/prefill.cu b/engine/src/prefill.cu
+index b18f29b..551e4bd 100644
+--- a/engine/src/prefill.cu
++++ b/engine/src/prefill.cu
+@@ -13,6 +13,7 @@
+ #include "engine_impl.hpp"
+ #include "env.hpp"
+ #include "pf_ring_plan.hpp"
++#include "dflash2.hpp"
+ #if FNX_HIP
+ #include "hip/rccl.h"
+ #endif
+@@ -1415,6 +1416,9 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
+     }
+     pf_tails(true);
+     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
++#if FNX_35B
++    if (d2_) d2_pf_begin((int) tokens.size());
++#endif
+     if (pf_[0]->seq >= PF_SEQ_RESET) {
+         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
+         pf_seq_reset(0);
+@@ -1487,8 +1491,92 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
+         }
+         ch = std::move(next);
+     }
++#if FNX_35B
++    if (d2_) d2_pf_finish();
++#endif
+ }
+ 
++#if FNX_35B
++// The DFlash 2 drafter over a prompt (dflash2.hpp): the rings keep the read's last D2WIN positions. After the hc read of each of its
++// layers a card sums fc's block of the layer's mixed input for the rows it read there (every row, or its half of a chunk in a pass
++// that splits the hc reads); after the read the halves cross through the host, and every card makes the rows' k | v.
++void Engine::d2_pf_begin(int n_tokens) {
++    Dflash2& d2 = *d2_;
++    const int end = pos_ + n_tokens;
++    d2.pf_from = std::max(pos_, end - D2WIN), d2.pf_to = end;
++    for (auto& h : d2.pf_have) h.clear();
++}
++void Engine::d2_pf_tap(int c, Pf& p, int l, const float* mixed, int pos_first, int nrows, void* st) {
++    Dflash2& d2 = *d2_;
++    const int k = d2.tap_of[l];
++    if (k < 0 || d2.pf_from < 0) return;
++    const int a = std::max(pos_first, d2.pf_from), n = std::min(pos_first + nrows, d2.pf_to) - a;
++    if (n <= 0) return;
++    const D2Card& d = d2.cards[(size_t) c];
++    const Q8S& w = d.fck[k].s;
++    cudaStream_t s = (cudaStream_t) st;
++    // the rows as f16 in the drafter's own buffer (xh holds the layer's); wh is free between the hc read and the layer's first product
++    k_f32_f16<<<grid_for((size_t) n * N), 256, 0, s>>>(mixed + (size_t) (a - pos_first) * N, (size_t) n * N, reinterpret_cast<__half*>(d.ph16));
++    const int slice = (int) std::min<size_t>(N, PF_WH / N / 128 * 128);
++    for (int r0 = 0; r0 < N; r0 += slice) {
++        const int nr = std::min(slice, N - r0);
++        k_q8s_f16<<<grid_for((size_t) nr * N), 256, 0, s>>>(w.q + (size_t) r0 * N, w.d + (size_t) r0 * N / 32, (size_t) nr * N, p.wh);
++        // summed in f32 (the prompt path's own products sum in f16 with FNX_PF_F16ACC: over 2048 terms that left these rows a cosine
++        // of 0.98 to the ones a window makes, w51)
++        const float one = 1.0f, zero = 0.0f;
++        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, nr, n, N, &one, p.wh, CUDA_R_16F, N, reinterpret_cast<const __half*>(d.ph16), CUDA_R_16F, N, &zero,
++                         d.ptmp + r0, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "dflash2: gemm");
++    }
++    d2_acc(d.pcx + (size_t) (a - d2.pf_from) * N, d.ptmp, (size_t) n * N, k > 0, s);
++    if (k == 0) d2.pf_have[c].push_back({a - d2.pf_from, a - d2.pf_from + n});
++}
++void Engine::d2_pf_finish() {
++    Dflash2& d2 = *d2_;
++    const int from = d2.pf_from, n = d2.pf_to - d2.pf_from;
++    d2.pf_from = -1;
++    if (from < 0 || n <= 0) return;
++    for (CardBuf* b : cb_) ckc(cudaSetDevice(b->dev), "set"), ckc(cudaStreamSynchronize(b->st), "dflash2: prompt sync");
++    // what a card did not sum itself comes from the other one
++    static_assert(NCARD == 2, "d2_pf_finish: two cards");
++    bool whole = true;
++    for (int c = 0; c < NCARD && whole; ++c) {
++        std::vector<char> have((size_t) n, 0), oth((size_t) n, 0);
++        for (const auto& r : d2.pf_have[c]) std::fill(have.begin() + r.first, have.begin() + r.second, 1);
++        for (const auto& r : d2.pf_have[1 - c]) std::fill(oth.begin() + r.first, oth.begin() + r.second, 1);
++        for (int i = 0; i < n && whole;) {
++            if (have[(size_t) i]) { ++i; continue; }
++            int e = i;
++            while (e < n && !have[(size_t) e] && oth[(size_t) e]) ++e;
++            if (e == i) { whole = false; break; }
++            ckc(cudaSetDevice(cb_[1 - c]->dev), "set");
++            ckc(cudaMemcpy(d2.h_pcx, d2.cards[(size_t) (1 - c)].pcx + (size_t) i * N, (size_t) (e - i) * N * 4, cudaMemcpyDeviceToHost), "dflash2: rows out");
++            ckc(cudaSetDevice(cb_[c]->dev), "set");
++            ckc(cudaMemcpy(d2.cards[(size_t) c].pcx + (size_t) i * N, d2.h_pcx, (size_t) (e - i) * N * 4, cudaMemcpyHostToDevice), "dflash2: rows in");
++            i = e;
++        }
++    }
++    if (!whole) {   // a path that did not pass every row by a tap: the drafter starts without this prompt
++        static bool said = false;
++        if (!said) std::fprintf(stderr, "dflash2: a prompt pass left rows without their layer inputs: its context starts after the prompt\n"), said = true;
++        d2_invalidate();
++        return;
++    }
++    const int ng = (n + MAXT - 1) / MAXT;
++    for (int g = 0; g < ng; ++g) d2.h_pos[g] = from + g * MAXT;
++    for (int c = 0; c < NCARD; ++c) {
++        const D2Card& d = d2.cards[(size_t) c];
++        CardBuf& b = *cb_[c];
++        ckc(cudaSetDevice(b.dev), "set");
++        ckc(cudaMemcpyAsync(d.ppos, d2.h_pos, (size_t) ng * sizeof(int), cudaMemcpyHostToDevice, b.st), "dflash2: positions");
++        for (int g = 0; g < ng; ++g) d2_ingest(d2, d, d.pcx + (size_t) g * MAXT * N, std::min(MAXT, n - g * MAXT), d.ppos + g, b.st);
++    }
++    for (CardBuf* b : cb_) ckc(cudaSetDevice(b->dev), "set"), ckc(cudaStreamSynchronize(b->st), "dflash2: prompt rows");
++    if (d2.lane != cur_) d2.lane = cur_, d2.lo = d2.hi = from;
++    d2.note_write(from, from + n, from + n);
++    d2.win_pos = -1;
++}
++#endif
++
+ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between) {
+     const auto t_pass = std::chrono::steady_clock::now();
+     // FNX_NVPROF_PASS=K: nvprof's trace (--profile-from-start off) of the process's K-th prompt pass alone
+@@ -1725,9 +1813,16 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+                         ckc(cudaStreamWaitEvent(p.ag_st, p.ev_hcd[j], 0), "gather after the hc read");
+                         pf_gather(p, c, mx, N, C, p.ag_st);
+                         ckc(cudaEventRecord(p.ev_agd[j], p.ag_st), "gather done");
++#if FNX_35B
++                        if (d2_ && nr > 0)   // the DFlash 2 drafter's context: this layer's mixed input, the rows this card read
++                            d2_pf_tap(c, p, l, mx + (size_t) r0 * N, pos0[(size_t) j] + r0, nr, s);
++#endif
+                     } else {
+                         pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, mx,
+                                    p.inj_a, C, s);
++#if FNX_35B
++                        if (d2_) d2_pf_tap(c, p, l, mx, pos0[(size_t) j], C, s);
++#endif
+                     }
+                 });
+             };
+@@ -1963,6 +2058,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
+                 }
+                 pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, p.mixed,
+                            p.inj_a, C, s);
++#if FNX_35B
++                if (d2_) d2_pf_tap(c, p, l, p.mixed, pos0[(size_t) j], C, s);   // the DFlash 2 drafter's context: this layer's mixed input
++#endif
+                 if (!is_attn(l)) {
+                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
+                     pf_prof_mark(b, PF_QKVZ);
+diff --git a/engine/src/session.cpp b/engine/src/session.cpp
+index e0d24be..31d278c 100644
+--- a/engine/src/session.cpp
++++ b/engine/src/session.cpp
+@@ -559,6 +559,67 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+         }
+         return d;
+     };
++    // FNX_DFLASH2 (Qwen4-35B-A3B, src/dflash2.hpp): a DFlash 2 block drafts up to 7 tokens at once where an MTP chain would run (no
++    // lookup run). FNX_DFLASH2_MODE:
++    //   1 (the default) the block when
++    //     - the draft layer's own first draft has a share of at least FNX_DFLASH2_P1 (0.95) among its candidates: the text ahead is
++    //       one it can tell, and only there do a block's drafts stand (an ungated block: 3.7 of 7 after a share of 0.99, 0.7 under
++    //       0.5, w50);
++    //     - the request's recent blocks kept at least FNX_DFLASH2_KEEP (2) drafts on average (decayed 0.8 a block; the first two
++    //       blocks are free, and every FNX_DFLASH2_TRIAL-th (8th) such round tries one again): prose, where a block keeps one or
++    //       two, goes back to the chain;
++    //     - less than FNX_DFLASH2_COPY (0.5) of the request's recent tokens (decayed 0.9 a round) came from lookup runs: an edit's
++    //       copy goes on after a changed place, and the chain hands it back to the lookup at 4 ms a token where a block would
++    //       draft it itself at 6.
++    //     Otherwise the chain as before. The block's first draft is the surer of the two (FNX_DFLASH2_D1=0: the block's own);
++    //   2 the block always (the draft layer's first call kept); 3 the block in the draft layer's place (no call of it while the block
++    //     can run); 0 never.
++    // A block's draft j stands while the top share of its candidates is at least FNX_DFLASH2_QMIN (0.6) and the product of the
++    // shares so far at least FNX_DFLASH2_PMIN (0.55): the row's distribution decides, never the token drawn from it, so the output
++    // keeps the model's distribution. The settings are engine-q35/d2_policy.py's on a log of every position of 24 answers (w59): the rules
++    // replayed over the text with the measured costs of a window, a block and a draft-layer call.
++#if FNX_35B
++    static const int d2_mode = (int) env_int("FNX_DFLASH2_MODE", 1);
++    static const int d2_k = std::max(1, std::min(7, (int) env_int("FNX_DFLASH2_K", 7)));
++    static const double d2_qmin = cost_env("FNX_DFLASH2_QMIN", 0.6), d2_pmin = cost_env("FNX_DFLASH2_PMIN", 0.55);
++    static const bool d2_stats = env_int("FNX_DFLASH2_STATS", 0) != 0;
++    static const double d2_p1 = cost_env("FNX_DFLASH2_P1", 0.95), d2_keep = cost_env("FNX_DFLASH2_KEEP", 2.0), d2_copy = cost_env("FNX_DFLASH2_COPY", 0.5);
++    static const int d2_trial = std::max(1, (int) env_int("FNX_DFLASH2_TRIAL", 8));
++    static const bool d2_first = env_int("FNX_DFLASH2_D1", 1) != 0;
++    // FNX_DFLASH2_TRACE=<file> (measuring; appends): per block round "nd acc verify_ms draft_ms mtp_ok mtp_p1 share.." with the drafts
++    // offered and stood, whether the draft layer's own first draft was the model's token (-1: it did not run) and its top share,
++    // and each offered draft's top share among its candidates
++    static std::FILE* const d2_tr = [] {
++        const char* f = std::getenv("FNX_DFLASH2_TRACE");
++        return f != nullptr && f[0] != '\0' ? std::fopen(f, "a") : nullptr;
++    }();
++#endif
++#if FNX_35B
++    // FNX_DFLASH2_LOG=<file> (measuring; appends; slow: no draft is used, so every position is a round): per request "#P" and its
++    // prompt's tokens, then per position "pos anchor | m tok:share .. | a tok:share .. | b tok:share .." with the draft layer's
++    // chain of K drafts, the block's 7 drafts by its own walk, and its walk from the draft layer's first draft; a draft's share is
++    // its top share among its candidates. The next line's anchor is the token the model wrote. For fitting when which draft pays
++    // (engine-q35/d2_policy.py), on text that does not depend on the drafts
++    static std::FILE* const d2_log = [] {
++        const char* f = std::getenv("FNX_DFLASH2_LOG");
++        return f != nullptr && f[0] != '\0' ? std::fopen(f, "a") : nullptr;
++    }();
++    if (d2_log) {
++        std::fprintf(d2_log, "#P");
++        for (const int t : prompt_) std::fprintf(d2_log, " %d", t);
++        std::fprintf(d2_log, "\n");
++    }
++#endif
++    std::vector<double> d2_shares;   // this round's block drafts' shares
++    int mtp_d1 = -1;                 // the draft layer's first draft of this round (-1: it did not run)
++    double mtp_p1 = 0.0;
++    int round_arm = -1;   // this window's drafts: 0 an MTP chain, 1 a DFlash 2 block, 2 a lookup run, -1 none
++    long tot_n[3] = {0, 0, 0}, tot_tok[3] = {0, 0, 0}, tot_off[3] = {0, 0, 0};   // FNX_DFLASH2_STATS: rounds, tokens, drafts by source
++    double tot_ms[3] = {0.0, 0.0, 0.0};
++    long pos_tried[2][MAXT] = {}, pos_stood[2][MAXT] = {};   // per source and draft position: reached (every draft before it stood), stood
++    double keep_ema = 0.0;           // the drafts the request's recent blocks kept (decayed)
++    long keep_n = 0, sure_n = 0;     // its blocks so far; its rounds that could have had one
++    double lk_tok = 0.0, all_tok = 0.0;   // the request's recent tokens from lookup runs, and all of them (decayed)
+     Finish fin = Finish::length;
+     for (;;) {
+         if (stop && stop->load()) {
+@@ -699,6 +760,19 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+                 done = true;
+             }
+         }
++        lk_tok = lk_tok * 0.9 + (round_arm == 2 ? used : 0), all_tok = all_tok * 0.9 + used;
++        if (round_arm >= 0) {   // FNX_DFLASH2_STATS: the round's tokens and time by its drafts' source
++            ++tot_n[round_arm], tot_tok[round_arm] += used, tot_off[round_arm] += (long) drafts.size(), tot_ms[round_arm] += tr_vms + tr_dms;
++            for (int j = 0; round_arm < 2 && j < (int) drafts.size() && j < n && j < MAXT; ++j) ++pos_tried[round_arm][j], pos_stood[round_arm][j] += j < n - 1 ? 1 : 0;
++#if FNX_35B
++            if (d2_tr && round_arm == 1) {
++                std::fprintf(d2_tr, "%d\t%d\t%.3f\t%.3f\t%d\t%.4f", (int) drafts.size(), n - 1, tr_vms, tr_dms, mtp_d1 < 0 ? -1 : (mtp_d1 == o[0] ? 1 : 0), mtp_p1);
++                for (const double v : d2_shares) std::fprintf(d2_tr, "\t%.4f", v);
++                std::fprintf(d2_tr, "\n");
++            }
++#endif
++        }
++        round_arm = -1;
+         const auto tc = std::chrono::steady_clock::now();
+         e_.commit(used);
+         st.commit_ms += ms_since(tc);
+@@ -713,7 +787,67 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+         if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
+         Dist q1;
+         tr_q.clear(), tr_p1.clear(), tr_raw.clear();
+-        const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
++        int d1 = -1;
++        bool d2_have = false;   // FNX_DFLASH2_MODE 3: this round's block ran instead of the draft layer's call, d1 is its first draft
++        std::vector<std::pair<float, int>> d2_c0;
++#if FNX_35B
++        if (d2_mode >= 3 && speculate && e_.d2_ready() && e_.d2_block(x)) {
++            st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
++            chain_draft_ms += e_.last_draft_ms;
++            d2_c0 = e_.d2_row(0, x);
++            if (!d2_c0.empty()) {
++                d2_have = true;
++                d1 = d2_c0[0].second;
++                if (samp_drafts) {
++                    q1 = make_dist(d2_c0, s);
++                    d1 = draw(q1, unif(rng));
++                }
++            }
++        }
++#endif
++#if FNX_35B
++        if (d2_log && speculate) {   // the two drafters' proposals for this position, none of them used
++            const auto share_of = [](const std::vector<std::pair<float, int>>& cand) {
++                double sum = 0.0;
++                for (const auto& c : cand) sum += std::exp((double) c.first - (double) cand[0].first);
++                return cand.empty() ? 0.0 : 1.0 / sum;
++            };
++            std::fprintf(d2_log, "%d %d | m", p + used, x);
++            int m1 = e_.draft(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, nullptr, true);
++            std::fprintf(d2_log, " %d:%.4f", m1, share_of(e_.last_draft_cands));
++            int prev = m1;
++            for (int j = 1; j < K_; ++j) {
++                prev = e_.draft(1, false, j == 1 ? used - 1 : 0, {prev}, p + used - 1 + j, nullptr, true);
++                std::fprintf(d2_log, " %d:%.4f", prev, share_of(e_.last_draft_cands));
++            }
++            if (e_.d2_ready() && e_.d2_block(x)) {
++                for (int v = 0; v < 2; ++v) {
++                    std::fprintf(d2_log, v ? " | b" : " | a");
++                    prev = x;
++                    for (int j = 0; j < 7; ++j) {
++                        const std::vector<std::pair<float, int>> cand = e_.d2_row(j, prev);
++                        if (cand.empty()) break;
++                        prev = v == 1 && j == 0 ? m1 : cand[0].second;
++                        std::fprintf(d2_log, " %d:%.4f", prev, share_of(cand));
++                    }
++                }
++            }
++            std::fprintf(d2_log, "\n");
++            drafts.clear(), qs.clear();
++            mtp_round = false;
++            continue;
++        }
++#endif
++        mtp_d1 = -1, mtp_p1 = 0.0;
++        if (!d2_have) {
++            d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
++            mtp_d1 = d1;
++            if (!e_.last_draft_cands.empty()) {
++                double sum = 0.0;
++                for (const auto& c : e_.last_draft_cands) sum += std::exp((double) c.first - (double) e_.last_draft_cands[0].first);
++                mtp_p1 = 1.0 / sum;
++            }
++        }
+         const double d1_p1 = dp_p1, d1_q = dp_q;
+         mtp_round = false;
+         if (!speculate) {
+@@ -728,12 +862,64 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+             // memo_patch.py: the window's row 0 is x = ctx.back(), the run's third token (position match + 2), its drafts the ones after
+             if (match >= 0) e_.memo_src(match + LOOKUP_N - 1);
+             qs[0] = std::move(q1);
++            round_arm = 2;
+             continue;
+         }
++#if FNX_35B
++        if (d2_mode > 0 && (d2_have || e_.d2_ready())) {
++            bool use = d2_mode >= 2;
++            if (d2_mode == 1 && mtp_p1 >= d2_p1 && !(all_tok > 0.0 && lk_tok / all_tok >= d2_copy)) {
++                ++sure_n;
++                use = keep_n < 2 || keep_ema >= d2_keep || sure_n % d2_trial == 0;
++            }
++            const bool ran_here = use && !d2_have && e_.d2_block(x);
++            if (ran_here) {
++                st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
++                chain_draft_ms += e_.last_draft_ms;
++                d2_c0 = e_.d2_row(0, x);
++                d2_have = true;
++            }
++            if (use && d2_have) {
++                drafts.clear(), qs.clear(), d2_shares.clear();
++                int prev = x;
++                double prod = 1.0;
++                for (int j = 0; j < d2_k; ++j) {
++                    const std::vector<std::pair<float, int>> cand = j == 0 ? d2_c0 : e_.d2_row(j, prev);
++                    if (cand.empty()) break;
++                    double sum = 0.0;
++                    for (const auto& c : cand) sum += std::exp((double) c.first - (double) cand[0].first);
++                    double share = 1.0 / sum;
++                    int d = cand[0].second;
++                    Dist q;
++                    if (j == 0 && !ran_here) {   // mode 3: d1 is this row's, drawn above
++                        d = d1, q = q1;
++                    } else if (j == 0 && mtp_d1 >= 0 && d2_first && mtp_p1 >= share) {   // the draft layer's first draft is the surer one
++                        d = d1, q = q1, share = mtp_p1;
++                    } else if (samp_drafts) {
++                        q = make_dist(cand, s);
++                        d = draw(q, unif(rng));
++                    }
++                    prod *= share;
++                    if (share < d2_qmin || prod < d2_pmin) break;   // the row's distribution decides, never the token drawn from it
++                    drafts.push_back(d);
++                    qs.push_back(std::move(q));
++                    d2_shares.push_back(share);
++                    prev = d;
++                }
++                keep_ema = keep_n == 0 ? (double) drafts.size() : keep_ema * 0.8 + 0.2 * (double) drafts.size();
++                ++keep_n;
++                if (drafts.empty() && mtp_d1 >= 0) drafts = {d1}, qs.assign(1, q1), d2_shares = {mtp_p1};   // not even one: the draft layer's (drawn from q1)
++                round_arm = 1;
++                if (tr_file) tr_q.clear(), tr_p1.clear(), tr_raw.clear();
++                continue;
++            }
++        }
++#endif
+         // the MTP chain: each draft from the draft layer's own row for the one before
+         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
+         // chain cost prose ~0.9 ms a round)
+         mtp_round = true;
++        round_arm = 0;
+         if (iso_set != nullptr) {   // FNX_DRAFT_STOP_ISO: up to K drafts while the estimated survival holds
+             stop_iso::Chain chain(iso_set);
+             drafts.clear(), qs.clear();
+@@ -768,6 +954,25 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+         }
+     }
+     if (tr_file) std::fflush(tr_file);
++#if FNX_35B
++    if (d2_tr) std::fprintf(d2_tr, "#\n"), std::fflush(d2_tr);   // a request's end
++    if (d2_log) std::fprintf(d2_log, "#E %d\n", x), std::fflush(d2_log);   // and its last token
++    if (d2_stats && tot_n[0] + tot_n[1] + tot_n[2] > 0) {
++        std::fprintf(stderr, "session: drafts by source:");
++        for (int a = 0; a < 3; ++a)
++            if (tot_n[a] > 0)
++                std::fprintf(stderr, " %s %ld rounds, %.2f tokens a round, %.2f of %.2f drafts stood, %.2f ms a round (%.1f tok/s);", a == 0 ? "mtp" : a == 1 ? "dflash2" : "lookup",
++                             tot_n[a], (double) tot_tok[a] / (double) tot_n[a], (double) (tot_tok[a] - tot_n[a]) / (double) tot_n[a],
++                             (double) tot_off[a] / (double) tot_n[a], tot_ms[a] / (double) tot_n[a], 1000.0 * (double) tot_tok[a] / tot_ms[a]);
++        for (int a = 0; a < 2; ++a) {
++            if (tot_n[a] == 0) continue;
++            std::fprintf(stderr, " %s by position:", a ? "dflash2" : "mtp");
++            for (int j = 0; j < MAXT && pos_tried[a][j] > 0; ++j) std::fprintf(stderr, " %ld/%ld", pos_stood[a][j], pos_tried[a][j]);
++            std::fprintf(stderr, ";");
++        }
++        std::fprintf(stderr, " %s\n", e_.d2_stats().c_str());
++    }
++#endif
+     prompt_.clear();
+     timing_ = nullptr;
+     st.decode_ms = ms_since(t0);
+diff --git a/engine/tools/sfnx.cpp b/engine/tools/sfnx.cpp
+index 073c714..8e45b43 100644
+--- a/engine/tools/sfnx.cpp
++++ b/engine/tools/sfnx.cpp
+@@ -43,6 +43,7 @@
+ #include <vector>
+ 
+ #include "../src/batch.hpp"
++#include "../src/dflash2.hpp"
+ #include "../src/engine.hpp"
+ #include "../src/env.hpp"
+ #include "../src/session.hpp"
+@@ -1107,6 +1108,9 @@ int main(int argc, char** argv) {
+     // made in place and failed like the rest, so a card or link refused at load ends with its reason too
+     std::optional<fnx::Model> m;
+     std::optional<fnx::Mtp> mtp;
++#if FNX_35B
++    std::optional<fnx::Dflash2> d2;   // FNX_DFLASH2=<gguf>: the DFlash 2 drafter beside the draft layer (src/dflash2.hpp)
++#endif
+     std::optional<fnx::Engine> e;
+     try {
+         fnx::vram_step("zacetek");
+@@ -1114,9 +1118,18 @@ int main(int argc, char** argv) {
+         fnx::vram_step("model");
+         mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
+         fnx::vram_step("plast ugibanja");
++#if FNX_35B
++        if (const char* f = std::getenv("FNX_DFLASH2"); f != nullptr && f[0] != '\0') {
++            d2.emplace(*m, f);
++            fnx::vram_step("dflash2");
++        }
++#endif
+         e.emplace(*m, a.max_ctx, a.batch);
+         fnx::vram_step("pogon");
+         e->mtp_attach(*mtp);
++#if FNX_35B
++        if (d2) e->d2_attach(*d2);
++#endif
+         fnx::vram_step("pripeta plast ugibanja");
+         fnx::model_loaded(*m);
+         fnx::vram_step("konec nalaganja");
+-- 
+2.54.0 (Apple Git-157)
+

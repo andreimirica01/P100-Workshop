@@ -1,0 +1,281 @@
+diff --git a/src/kernels/cuda/native_mmvq.cu b/src/kernels/cuda/native_mmvq.cu
+index 21d3392f..8a5b7b6a 100644
+--- a/src/kernels/cuda/native_mmvq.cu
++++ b/src/kernels/cuda/native_mmvq.cu
+@@ -1417,15 +1417,72 @@ template<> struct B6X<Q6KTraits> {
+         for (int i = 0; i < 2; ++i) {
+             const int vil = (w.vl >> (4 * i)) & 0x0f0f0f0f;
+             const int vih = ((w.vh >> (4 * i)) << 4) & 0x30303030;
++#if defined(STRATA_EXPERIMENTAL_SM60) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
++            // sm60-dense-fmul: sub32_bytes is __vsubss4(x, 0x20202020) for Q6_K's codes (see its comment); the scale
++            // multiply as an exact float product (|dp * sc| <= 4 * 32 * 127 * 255 < 2^23)
++            const int vi = (int) (((unsigned) (vil | vih) + 0x60606060u) ^ 0x80808080u);
++            sumf += x.d8[i] * __fmul_rn((float) STRATA_DP4A(vi, x.u[i], 0), (float) w.sc[i]);
++#else
+             const int vi = __vsubss4(vil | vih, 0x20202020);
+             sumf += x.d8[i] * (STRATA_DP4A(vi, x.u[i], 0) * w.sc[i]);
++#endif
+         }
+         return w.d * sumf;
+     }
+ };
+-template<typename T, int KIND> struct B6XK {   // Q4_K (KIND 4) and Q5_K (KIND 5): the same activation fragment
++// sm60-dense-hoist: q4_q8_dot_impl / q5_q8_dot_impl with dot2 passed in.  dot2 = dp4a(0x01010101, u, ...) is the sum of
++// the column's 8 activation bytes: it does not depend on the weights, but the emulated dp4a (inline PTX on sm_60) is
++// opaque to the compiler, so it was recomputed for every row - 16 of the 32 VMAD of a (row, column).  The integer is
++// the same (a sum of the same 8 bytes), every float operation and its order are the originals'.
++__device__ __forceinline__ float q4_q8_dot_h(const int* __restrict__ v, const int* __restrict__ u, const int* __restrict__ dot2,
++                                             const uint8_t* __restrict__ sc, const uint8_t* __restrict__ m, const half2& dm4,
++                                             const float* __restrict__ d8) {
++    float sumf_d = 0.0f;
++    float sumf_m = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        const int v0i = (v[0] >> (4 * i)) & 0x0f0f0f0f;
++        const int v1i = (v[1] >> (4 * i)) & 0x0f0f0f0f;
++        const int dot1 = STRATA_DP4A(v1i, u[2 * i + 1], STRATA_DP4A(v0i, u[2 * i], 0));
++        // sm60-dense-fmul: an int32 multiply is 3 XMAD on sm_60; the operands are small (|dot1 * sc| < 2^21,
++        // |dot2 * m| < 2^19), so float x float is exact and is the float of the integer product
++        const float p1 = __fmul_rn((float) dot1, (float) (int) sc[i]);
++        const float p2 = __fmul_rn((float) dot2[i], (float) (int) m[i]);
++        sumf_d += d8[i] * p1;
++        sumf_m += d8[i] * p2;
++    }
++    const float2 dm4f = __half22float2(dm4);
++    return dm4f.x * sumf_d - dm4f.y * sumf_m;
++}
++__device__ __forceinline__ float q5_q8_dot_h(const int* __restrict__ vl, const int* __restrict__ vh, const int* __restrict__ u,
++                                             const int* __restrict__ dot2, const uint8_t* __restrict__ sc,
++                                             const uint8_t* __restrict__ m, const half2& dm5, const float* __restrict__ d8) {
++    float sumf_d = 0.0f;
++    float sumf_m = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        const int vl0i = (vl[0] >> (4 * i)) & 0x0f0f0f0f;
++        const int vl1i = (vl[1] >> (4 * i)) & 0x0f0f0f0f;
++        const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
++        const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
++        const int v0i = vl0i | vh0i;
++        const int v1i = vl1i | vh1i;
++        const int dot1 = STRATA_DP4A(v0i, u[2 * i], STRATA_DP4A(v1i, u[2 * i + 1], 0));
++        // sm60-dense-fmul: an int32 multiply is 3 XMAD on sm_60; the operands are small (|dot1 * sc| < 2^21,
++        // |dot2 * m| < 2^19), so float x float is exact and is the float of the integer product
++        const float p1 = __fmul_rn((float) dot1, (float) (int) sc[i]);
++        const float p2 = __fmul_rn((float) dot2[i], (float) (int) m[i]);
++        sumf_d += d8[i] * p1;
++        sumf_m += d8[i] * p2;
++    }
++    const float2 dm5f = __half22float2(dm5);
++    return dm5f.x * sumf_d - dm5f.y * sumf_m;
++}
++// STRATA_SM60_DENSE_HOIST=0 keeps the original dots (read once; the kernels take it as an argument-free global is not
++// possible, so the switch picks the instantiation: HOIST is a template parameter of B6XK)
++template<typename T, int KIND, bool HOIST = false> struct B6XK {   // Q4_K (KIND 4) and Q5_K (KIND 5): the same activation fragment
+     static constexpr bool ok = true;
+-    struct X { int u[4]; float d8[2]; };
++    struct X { int u[4]; int dot2[2]; float d8[2]; };
+     using W = typename T::W;
+     __device__ static X xload(const Q81Block* bq8, int iqs) {
+         X r;
+@@ -1437,18 +1494,30 @@ template<typename T, int KIND> struct B6XK {   // Q4_K (KIND 4) and Q5_K (KIND 5
+             const int* q8 = reinterpret_cast<const int*>(bq8i->qs) + ((iqs / 2) % 4);
+             r.u[2 * i] = q8[0];
+             r.u[2 * i + 1] = q8[4];
++            if constexpr (HOIST) r.dot2[i] = STRATA_DP4A(0x01010101, r.u[2 * i + 1], STRATA_DP4A(0x01010101, r.u[2 * i], 0));
++            else r.dot2[i] = 0;
+         }
+         return r;
+     }
+     __device__ static W wload(const typename T::Block* __restrict__ w, int iqs) { return T::load(w, iqs); }
+     __device__ static float dot(const W& w, const X& x) {
+         const uint8_t* sc = reinterpret_cast<const uint8_t*>(w.aux);
+-        if constexpr (KIND == 4) return q4_q8_dot_impl(w.v, x.u, sc, sc + 2, w.dm, x.d8);
+-        else return q5_q8_dot_impl(w.vl, w.vh, x.u, sc, sc + 2, w.dm, x.d8);
++        if constexpr (HOIST) {
++            if constexpr (KIND == 4) return q4_q8_dot_h(w.v, x.u, x.dot2, sc, sc + 2, w.dm, x.d8);
++            else return q5_q8_dot_h(w.vl, w.vh, x.u, x.dot2, sc, sc + 2, w.dm, x.d8);
++        } else {
++            if constexpr (KIND == 4) return q4_q8_dot_impl(w.v, x.u, sc, sc + 2, w.dm, x.d8);
++            else return q5_q8_dot_impl(w.vl, w.vh, x.u, sc, sc + 2, w.dm, x.d8);
++        }
+     }
+ };
++#if defined(STRATA_SM60_DENSE_HOIST_OFF)
+ template<> struct B6X<Q4KTraits> : B6XK<Q4KTraits, 4> {};
+ template<> struct B6X<Q5KTraits> : B6XK<Q5KTraits, 5> {};
++#else
++template<> struct B6X<Q4KTraits> : B6XK<Q4KTraits, 4, true> {};   // sm60-dense-hoist
++template<> struct B6X<Q5KTraits> : B6XK<Q5KTraits, 5, true> {};
++#endif
+ template<> struct B6X<IQ4XSTraits> {
+     static constexpr bool ok = true;
+     struct X { int u0[4], u1[4]; float dx; };
+@@ -1531,7 +1600,13 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
+         return false;
+     } else {
+         if (b6_rows_mode() <= 0 || !g_multi_exact || s26_tsum_on() || n_in / F::DIV < 1) return false;
+-        const int rows = b6_rows_mode() == 1 ? 2 : b6_rows_mode();
++        int rows = b6_rows_mode() == 1 ? 2 : b6_rows_mode();
++        // sm60-dense-rows: Q6_K with 4 rows a block (STRATA_SM60_Q6_ROWS=4; b6_mmvq_bench on a Tesla P100, 3 columns:
++        // gdn qkv 132 -> 114 us, gate 83 -> 74, out 84 -> 72, qsa q 157 -> 135; the other formats are no faster)
++        if constexpr (std::is_same<F, Q6KTraits>::value) {
++            static const int q6r = [] { const char* v = std::getenv("STRATA_SM60_Q6_ROWS"); return v ? std::atoi(v) : 0; }();
++            if (b6_rows_mode() == 1 && (q6r == 4 || q6r == 8) && NCOLS >= 2) rows = q6r;
++        }
+         const dim3 threads(WARP, WARPS);
+         if (rows == 2)
+             b6_mmvq_rows_kernel<F, NCOLS, 2><<<unsigned((n_out + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
+@@ -1613,6 +1688,15 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
+ // xor tree; each weight block is decoded once (the traits' `load`) and every column takes the single-column dot's own
+ // expression (the same *_q8_dot_impl calls), so each value is bitwise the multi-column kernel's. K-quants read the
+ // block-major copy; IQ4_XS, whose lanes read the same int of consecutive blocks, the position-major one.
++// sm60-dense-hoist: an Il type with xprep / applyp (HAS_XP); on in the STRATA_EXPERIMENTAL_SM60 build only
++template <class I, class = void> struct il_has_xp : std::false_type {};
++template <class I> struct il_has_xp<I, std::enable_if_t<I::HAS_XP>> : std::true_type {};
++#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(STRATA_SM60_DENSE_HOIST_OFF)
++constexpr bool kSm60DenseHoist = true;
++#else
++constexpr bool kSm60DenseHoist = false;
++#endif
++
+ struct IlIQ4XS {
+     using F = IQ4XSTraits;
+     static constexpr bool PM = true;
+@@ -1775,6 +1859,34 @@ struct IlQ4K {
+             }
+         }
+     }
++    // sm60-dense-hoist, interleaved kernels: the activation fragment of a weight block (its ints, scales and dot2, the
++    // sum of the column's bytes) once for the R rows a warp takes, instead of once per row; q4_q8_dot_h is q4_q8_dot_impl's arithmetic
++    static constexpr bool HAS_XP = true;
++    template <int NC> struct XP { int u[4][NC]; int dot2[2][NC]; float d8[2][NC]; };
++    template <int NC, class X>
++    __device__ static void xprep(const X& x, int kby, int iqs, XP<NC>& p) {
++        const int off = 2 * ((iqs / 2) / 4);   // F::load's bq8_offset
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const int b = kby + off + i;
++            x.u(b, (iqs / 2) % 4, p.u[2 * i]);
++            x.u(b, (iqs / 2) % 4 + 4, p.u[2 * i + 1]);
++            x.scales(b, p.d8[i]);
++#pragma unroll
++            for (int c = 0; c < NC; ++c) p.dot2[i][c] = STRATA_DP4A(0x01010101, p.u[2 * i + 1][c], STRATA_DP4A(0x01010101, p.u[2 * i][c], 0));
++        }
++    }
++    template <int NC>
++    __device__ static void applyp(const F::W& r, const XP<NC>& p, float (&out)[NC]) {
++        const uint8_t* sc = reinterpret_cast<const uint8_t*>(r.aux);
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            const int uc[4] = {p.u[0][c], p.u[1][c], p.u[2][c], p.u[3][c]};
++            const int d2[2] = {p.dot2[0][c], p.dot2[1][c]};
++            const float dc[2] = {p.d8[0][c], p.d8[1][c]};
++            out[c] = q4_q8_dot_h(r.v, uc, d2, sc, sc + 2, r.dm, dc);
++        }
++    }
+     template <int NC, class X>
+     __device__ static void apply(const F::W& r, const X& x, int kby, int iqs, float (&out)[NC]) {
+         int u[4][NC];
+@@ -1870,6 +1982,34 @@ struct IlQ5K {
+             }
+         }
+     }
++    // sm60-dense-hoist, interleaved kernels: the activation fragment of a weight block (its ints, scales and dot2, the
++    // sum of the column's bytes) once for the R rows a warp takes, instead of once per row; q5_q8_dot_h is q5_q8_dot_impl's arithmetic
++    static constexpr bool HAS_XP = true;
++    template <int NC> struct XP { int u[4][NC]; int dot2[2][NC]; float d8[2][NC]; };
++    template <int NC, class X>
++    __device__ static void xprep(const X& x, int kby, int iqs, XP<NC>& p) {
++        const int off = 2 * ((iqs / 2) / 4);   // F::load's bq8_offset
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const int b = kby + off + i;
++            x.u(b, (iqs / 2) % 4, p.u[2 * i]);
++            x.u(b, (iqs / 2) % 4 + 4, p.u[2 * i + 1]);
++            x.scales(b, p.d8[i]);
++#pragma unroll
++            for (int c = 0; c < NC; ++c) p.dot2[i][c] = STRATA_DP4A(0x01010101, p.u[2 * i + 1][c], STRATA_DP4A(0x01010101, p.u[2 * i][c], 0));
++        }
++    }
++    template <int NC>
++    __device__ static void applyp(const F::W& r, const XP<NC>& p, float (&out)[NC]) {
++        const uint8_t* sc = reinterpret_cast<const uint8_t*>(r.aux);
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            const int uc[4] = {p.u[0][c], p.u[1][c], p.u[2][c], p.u[3][c]};
++            const int d2[2] = {p.dot2[0][c], p.dot2[1][c]};
++            const float dc[2] = {p.d8[0][c], p.d8[1][c]};
++            out[c] = q5_q8_dot_h(r.vl, r.vh, uc, d2, sc, sc + 2, r.dm, dc);
++        }
++    }
+     template <int NC, class X>
+     __device__ static void apply(const F::W& r, const X& x, int kby, int iqs, float (&out)[NC]) {
+         int u[4][NC];
+@@ -1934,6 +2074,39 @@ struct IlQ3K {
+ struct IlQ6K {
+     using F = Q6KTraits;
+     static constexpr bool PM = false;
++    // sm60-dense-hoist, interleaved kernels: the activation fragment once for the R rows; the dot is q6_q8_dot_impl
++    // with sub32_bytes for the subtract that never saturates and the scale multiply as an exact float product
++    // (|dp * sc| <= 4 * 32 * 127 * 128 < 2^22)
++    static constexpr bool HAS_XP = true;
++    template <int NC> struct XP { int u[2][NC]; float d8[2][NC]; };
++    template <int NC, class X>
++    __device__ static void xprep(const X& x, int kby, int iqs, XP<NC>& p) {
++        const int off = 4 * (iqs / 16) + (iqs % 16) / 8;   // F::load's bq8_offset
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            x.u(kby + off + 2 * i, iqs % 8, p.u[i]);
++            x.scales(kby + off + 2 * i, p.d8[i]);
++        }
++    }
++    template <int NC>
++    __device__ static void applyp(const F::W& r, const XP<NC>& p, float (&out)[NC]) {
++        int vi[2];
++        float scf[2];
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const int vil = (r.vl >> (4 * i)) & 0x0f0f0f0f;
++            const int vih = ((r.vh >> (4 * i)) << 4) & 0x30303030;
++            vi[i] = sub32_bytes(vil | vih);
++            scf[i] = (float) (int) r.scales[4 * i];
++        }
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            float sumf = 0.0f;
++#pragma unroll
++            for (int i = 0; i < 2; ++i) sumf += p.d8[i][c] * __fmul_rn((float) STRATA_DP4A(vi[i], p.u[i][c], 0), scf[i]);
++            out[c] = r.d * sumf;
++        }
++    }
+     template <int NC, class X>
+     __device__ static void apply(const F::W& r, const X& x, int kby, int iqs, float (&out)[NC]) {
+         int u[2][NC];
+@@ -2183,6 +2356,19 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
+             for (int v = 0; v < 4; ++v) {
+                 const int kbx = SUB * (m0 + v) + lane / F::T;
+                 if (kbx < bpr) {
++                    if constexpr (il_has_xp<I>::value && kSm60DenseHoist) {   // sm60-dense-hoist: see I::xprep
++                        typename I::template XP<NC> xp;
++                        I::template xprep<NC>(x, kbx * F::KBY, kqs, xp);
++#pragma unroll
++                        for (int i = 0; i < R; ++i) {
++                            const int row = min(row0 + i, n_out - 1);
++                            const typename F::W wv = F::load(w + std::size_t(row) * bpr + kbx, kqs);
++                            float o[NC];
++                            I::template applyp<NC>(wv, xp, o);
++#pragma unroll
++                            for (int c = 0; c < NC; ++c) acc[v][i][c] += o[c];
++                        }
++                    } else {
+ #pragma unroll
+                     for (int i = 0; i < R; ++i) {
+                         const int row = min(row0 + i, n_out - 1);   // a partial last group recomputes its last row
+@@ -2192,6 +2378,7 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
+ #pragma unroll
+                         for (int c = 0; c < NC; ++c) acc[v][i][c] += o[c];
+                     }
++                    }
+                 }
+             }
+         }

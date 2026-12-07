@@ -1,0 +1,19 @@
+7805ab9 2026-11-18 Report two-card results of the eight-token index experiment
+53750dd 2026-11-18 Record GPU verify-stage timings for two-card code edits
+0a7cef0 2026-11-18 Publish X99 two-card comparisons, three-card results and Rust engine measurements
+0445e96 2026-11-18 Add opt-in longer proposals for strong lookup matches
+5ff401e 2026-11-18 Merge remote-tracking branch 'origin/x99-p100' into x99-p100
+c33b5bb 2026-11-18 Test longest-suffix draft selection on two P100 cards
+b84abab 2026-11-18 Merge branch 'Megla123:main' into x99-p100
+f392dc7 2026-11-18 UD-Q4_K_XL: FNX_MTP_NORM_STREAMS and 150 more expert slots a card (fresh text +3.3 %)
+c43e4b8 2026-11-18 Run GSQ-RCO IQ3_S with per-expert tensor slices on three Pascal GPUs
+404de0a 2026-11-17 IQ3_S and Edge0-145B: prompt-path jobs of 96 rows (build.sh's default now)
+e77663b 2026-11-16 UD-Q4_K_XL: prompt-path jobs of 96 rows and FNX_PF_JOBV=6 (long reads +33 %)
+a580ef7 2026-11-15 Edge0-145B: NVFP4 latent experts, D and U by group across the cards
+51ae7d9 2026-11-13 UD-Q4_K_XL: MTP draft experts as Q4_0 from the BF16 tensors (FNX_MTP_EXPERTS=q4_0)
+5005017 2026-11-13 tune/: check.py and tune.py for machines other than ours
+083ce00 2026-11-13 Coder: route only to the experts ISTA-DASLab's Coder release keeps
+5e29760 2026-11-13 UD-Q4_K_XL: 512k profile, FNX_EXPERT_DYN_GIB=18, FNX_PREFETCH_WANT=2
+8e44dc9 2026-11-13 UD-Q4_K_XL, the 64 GB mode and FNX_PF_SP
+5df8646 2026-11-12 README: the release is built for the IQ3_S file only
+5e88e8c 2026-11-12 P100 port of Strata's split engine for Qwen3.8-Flash-Next

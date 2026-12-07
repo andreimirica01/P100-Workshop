@@ -1,0 +1,29 @@
+#!/bin/bash
+# Qwen3.8-27B abliterated (huihui-ai Q6_K_L) on the P100 llama.cpp fork (Kmic-68, ~/engines/llama.cpp/llama.cpp-p100), replacing Strata on :8080.
+# Measured 2026-11-11, 256-token greedy answers (explanation / code / story):
+#   tensor split + MTP (these settings): 42.1 / 53.9 / 31.1 tok/s; plain decode 28.6 tok/s, prompt 260 tok/s (pp512)
+#   layer split + MTP: 36.5 / 45.5 / 24.0; stock llama.cpp, no MTP: 10.7
+# Tensor split needs the kernel booted with iommu=pt (otherwise VT-d drops the P2P writes and it hangs).
+# Drafts are sampled like the answer (the fork's recipe): at the default temp 1.0 that measured ~+5% over greedy drafts
+# (code 51 vs 49, explanation 40 vs 37, story 30 vs 28 tok/s, 2026-11-11).
+# Default temperature 0.7 for code / technical work (user's choice, 2026-11-11; the model card says 1.0). The drafter
+# samples at the same 0.7, since drafts are accepted most often when they come from the answer's own distribution.
+# A client can still send its own temperature per request.
+# Install: copy to /usr/local/bin/llama27b-start (chmod 755). Same API key as Strata.
+# Sampling / anti-loop settings from the dashboard (ai-switch model settings, 2026-12-05): L27_* come from
+# /home/<user>/ai-switch/settings/llama27b.env through the unit drop-in zz-ai-switch-settings.conf. Unset = the values
+# below, the ones used before; repeat, presence and DRY stay at llama.cpp's defaults, which are off. ai-switch checks the values.
+T=${L27_TEMP:-0.7}
+export GGML_CUDA_P2P=1 GGML_CUDA_GRAPHS_PRE_VOLTA=3 LLAMA_SPEC_SAMPLE_TEMP=$T LLAMA_SPEC_DRAFT_TOPK=20
+# Fork recipe (p100-docs/QUICKSTART.md), text only, 131072 context (262144 runs out of VRAM with this 24.9 GB _L file:
+# VRAM grows ~0.5 GiB per card per 28K tokens) and a 32 GiB RAM prompt cache
+# (Strata is off, so RAM is free). Vision is OFF: with the F16 projector (~/models/qwen3.8-27b-abliterated-q6/mmproj-Qwen3.8-27B-F16.gguf) GPU0
+# had 161 MiB left and the first request died with CUDA out of memory (2026-11-11). To add it back, use -c 131072
+# or "--mmproj ... -mmdev CUDA1" and check VRAM with a long prompt.
+exec /home/<user>/engines/llama.cpp/llama.cpp-p100/build-opt/bin/llama-server \
+  -m /home/<user>/models/qwen3.8-27b-abliterated-q6/Huihui-Qwen3.8-27B-abliterated-Q6_K_L.gguf \
+  -ngl 99 -sm tensor -fa 1 -ctk q4_0 -ctv q4_0 -c 131072 -b 2048 -ub 2048 -np 1 --cache-ram 32768 \
+  --spec-type draft-mtp --spec-draft-n-max ${L27_DRAFT_N:-4} --spec-draft-p-min 0.2 -ngld 99 -ubd 64 -ctkd q4_0 -ctvd q4_0 \
+  --jinja --temp $T --top-k ${L27_TOP_K:-20} --top-p ${L27_TOP_P:-0.95} --min-p ${L27_MIN_P:-0.0} \
+  --repeat-penalty ${L27_REPEAT_PENALTY:-1.0} --presence-penalty ${L27_PRESENCE_PENALTY:-0.0} --dry-multiplier ${L27_DRY:-0} \
+  --host 0.0.0.0 --port 8080 --api-key-file /home/<user>/strata-api-key.txt

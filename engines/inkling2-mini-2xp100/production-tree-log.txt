@@ -1,0 +1,12 @@
+7c743d4 2026-11-23 Inkling 2: reasoning effort low by default, none without reasoning, a tool call without its comma read as a call; sampling tried and left out
+2367a38 2026-11-23 Inkling 2: docs for one P100 (ink2_1c): how the experts are placed and cached, speed and RAM within a systemd MemoryMax, quality, the lossy option, the clean-clone check, a card picture
+3b0341f 2026-11-23 Inkling 2: one P100 (ink2_1c): the most used experts in VRAM by a plan, the rest in RAM with an on-card cache, staged reading, a lossy option
+9b180da 2026-11-23 Inkling 2: run.sh keeps the log in a file too, DATA/ink2-PORT.log, each line with its time
+19bbb63 2026-11-23 Inkling 2: a reply that loops in its answer or a tool call ends, a client that leaves stops the engine in every part, a log line every minute
+d05521d 2026-11-23 Inkling 2: docs for short pieces read faster (p25-p27): what changed, pieces after a 16k chat, reads, quality, the clean-clone check, what did not help
+1190bfc 2026-11-23 Inkling 2: short pieces read faster (p25-p27): the Q8 experts straight from int8, expert tiles of 8 and 4 tokens, the reading path from 31 tokens
+3564723 2026-11-22 Inkling 2: docs for conversations that keep their place (p21-p23): checkpoints, parked conversations, the tokenizer, merged launches, against the morning build
+be863d1 2026-11-22 Inkling 2: conversations keep their place: checkpoints and parked conversations in RAM, a tokenizer that stays up, merged launches in writing
+ad61bf6 2026-11-22 Inkling 2: cut a reasoning that repeats itself and let the model answer
+e17fe74 2026-11-22 Inkling 2: the clean-clone check of p19e (256k and 512k) in docs
+7e92bab 2026-11-22 Inkling 2: reading 30-37 % faster (p19e): query blocks by the prompt, shared scratch in every mode, expert tiles from a list, card exchanges in slices overlapping the work

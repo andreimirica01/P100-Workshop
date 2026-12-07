@@ -1,0 +1,16 @@
+# /etc/systemd/system/gpu-idle-clocks.service
+# /etc/systemd/system/gpu-idle-clocks.service - 544 MHz while all P100s idle, each card's top clock (1569 with the overclock) the moment any works
+# (see gpu_idle_clocks.py). Measured 2026-11-15: idle 83.6 -> 61.5 W for both cards; a request after idle ~70 ms slower.
+[Unit]
+Description=P100 idle clocks: 544 MHz while idle, each card's top clock under load
+After=gpu-tune.service
+Wants=gpu-tune.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/gpu_idle_clocks.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

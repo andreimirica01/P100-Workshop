@@ -1,0 +1,28 @@
+# /etc/systemd/system/llama27b.service
+# /etc/systemd/system/llama27b.service - the 27B on port 8080 instead of Strata (they cannot share the two cards' VRAM).
+# Install (on r940-ai, as root):
+#   cp llama27b-start /usr/local/bin/ && chmod 755 /usr/local/bin/llama27b-start
+#   cp llama27b.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now llama27b
+# Back to Strata:  systemctl disable --now llama27b && systemctl enable --now strata
+[Unit]
+Description=Qwen3.8-27B abliterated on llama.cpp-p100 (port 8080)
+After=network-online.target gpu-tune.service
+Wants=network-online.target
+Conflicts=strata.service
+
+[Service]
+User=<user>
+WorkingDirectory=/home/<user>
+ExecStart=/usr/local/bin/llama27b-start
+Restart=on-failure
+RestartSec=10
+StandardOutput=append:/home/<user>/bench/strata-bench/llama27b.log
+StandardError=append:/home/<user>/bench/strata-bench/llama27b.log
+
+[Install]
+WantedBy=multi-user.target
+
+# /etc/systemd/system/llama27b.service.d/zz-ai-switch-settings.conf
+[Service]
+# the dashboard's model settings (ai-switch); a missing file = the defaults
+EnvironmentFile=-/home/<user>/ai-switch/settings/llama27b.env

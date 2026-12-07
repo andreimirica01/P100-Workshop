@@ -1,0 +1,25 @@
+# /etc/systemd/system/strata-split3-abl.service
+# /etc/systemd/system/strata-split3-abl.service - Qwen3.8 Flash Next on ALL 3 P100s (kenzu-x99 3-card split build), IQ3_S abliterated (SC117).
+# Added 2026-12-02 (Hermes) after the 3-card tests; profile /home/<user>/engines/p100-split/p100-data/profile-server-3gpu-abl.json (= profile-3gpu-*.json with port 8080, mode 0600).
+# Only one model service at a time on :8080; the switch page on :8070 picks which one runs and starts at boot.
+[Unit]
+Description=Strata split engine on 3x P100: Qwen3.8 Flash Next IQ3_S abliterated (SC117)
+After=network-online.target gpu-tune.service
+Wants=network-online.target gpu-tune.service
+Conflicts=strata.service strata-split.service llama27b.service inkling2.service inkling2-gate.service strata-split3-q4.service
+
+[Service]
+Type=simple
+User=<user>
+Group=<user>
+WorkingDirectory=/home/<user>/engines/kenzu-x99/kenzu-x99
+ExecStart=/bin/bash /home/<user>/engines/kenzu-x99/kenzu-x99/run.sh /home/<user>/engines/p100-split/p100-data --config /home/<user>/engines/p100-split/p100-data/profile-server-3gpu-abl.json --host 0.0.0.0 --port 8080
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=900
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

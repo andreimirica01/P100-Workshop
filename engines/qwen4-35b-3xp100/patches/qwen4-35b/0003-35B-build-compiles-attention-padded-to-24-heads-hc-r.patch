@@ -1,0 +1,370 @@
+From 3ea38dc2d8060f8542d892869a1cd2fb709dacb6 Mon Sep 17 00:00:00 2001
+From: andreimirica01 <andreimirica01@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 13:45:38 +0200
+Subject: [PATCH 3/6] 35B build compiles: attention padded to 24 heads, hc row
+ groups, MTP converter, KV slots
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ engine/src/card_split.hpp |   2 +-
+ engine/src/hc.cuh         |   3 +-
+ engine/src/kernels.hpp    |   2 +-
+ engine/src/model.cpp      |   9 +-
+ engine/src/model.hpp      |   4 +-
+ engine/tools/mtp_35b.py   | 250 ++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 263 insertions(+), 7 deletions(-)
+ create mode 100644 engine/tools/mtp_35b.py
+
+diff --git a/engine/src/card_split.hpp b/engine/src/card_split.hpp
+index 4daa86c..2644266 100644
+--- a/engine/src/card_split.hpp
++++ b/engine/src/card_split.hpp
+@@ -85,7 +85,7 @@ static_assert(split_check::matches(split_check::K3, split_check::V3, split_check
+ static_assert(split_check::matches(split_check::K2, split_check::V2, split_check::F2), "the split rule moves two cards' split");
+ #endif
+ static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
+-#if FNX_35B   // padded to 18 key and query heads: 2, 3 and 6 cards
++#if FNX_35B   // padded to 18 key and 24 query heads: 2, 3 and 6 cards
+ static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(6), "the 35B build splits over 2, 3 or 6 cards");
+ #else
+ static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(4) && ncard_ok(6) && ncard_ok(8) && !ncard_ok(5) && !ncard_ok(7) && !ncard_ok(9),
+diff --git a/engine/src/hc.cuh b/engine/src/hc.cuh
+index 9e6869b..0b8243a 100644
+--- a/engine/src/hc.cuh
++++ b/engine/src/hc.cuh
+@@ -15,7 +15,8 @@
+ namespace {
+ 
+ // 56 equal rectangles, one per SM of a P100: H_NS slices (H_SL: the widest) x H_RG row groups; group 1 has the inject rows too, a warp of its own
+-constexpr int H_SL = 384, H_NS = 28, H_SPS = H_NS / HC, H_R0 = 160;
++// H_R0: group 0's rows; the 35B's 260 rows split 128 + 132, so the up step's 16 lanes x 32 columns fit a block (FNX_35B)
++constexpr int H_SL = 384, H_NS = 28, H_SPS = H_NS / HC, H_R0 = FNX_35B ? 128 : 160;
+ constexpr int H_ROWS = LR + HC, H_RG = 2;
+ constexpr int H_TPRD = 4, H_DT = ((H_ROWS - H_R0) * H_TPRD + 31) / 32 * 32, H_BLOCKS = H_NS * H_RG;
+ static_assert(H_NS % HC == 0 && H_SL <= H_DT && H_R0 * H_TPRD % 32 == 0, "slices inside a stream, a thread per column, the inject rows from a warp's start");
+diff --git a/engine/src/kernels.hpp b/engine/src/kernels.hpp
+index 65eeb69..5cd0013 100644
+--- a/engine/src/kernels.hpp
++++ b/engine/src/kernels.hpp
+@@ -147,7 +147,7 @@ __host__ __device__ inline int kv_local_block(int j) { return j / NCARD; }
+ // Flash-Next's, for the attention kernels of kernels.cu a 27B build compiles and never launches
+ constexpr int KVP_BLOCKS = 48, KVP_POS = S27_PP, KVP_SLOTS = 13;
+ #else
+-constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = 13;   // slots: 12 attention layers + the draft layer
++constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = FNX_35B ? 11 : 13;   // slots: the attention layers (12; the 35B's 10) + the draft layer
+ #endif
+ static_assert(KVP_BLOCKS % NCARD == 0, "a page holds whole rounds of the cards");
+ constexpr float RING_MAX = 65504.0f;   // fp16's largest finite value: past it a sum between cards is out of range
+diff --git a/engine/src/model.cpp b/engine/src/model.cpp
+index 5fb789e..3cbb8b4 100644
+--- a/engine/src/model.cpp
++++ b/engine/src/model.cpp
+@@ -1149,7 +1149,8 @@ struct MtpFiles {
+         const std::string ex = ex_s ? ex_s : "q2_0";   // strata-split: Strata's draft-layer files (mtp/rt), no download; FNX_MTP_EXPERTS=q4_0 for sFNX's
+         if (ex == "q2_0") experts(dir + "/experts.bin");
+         else if (ex == "q4_0") experts_blocks(dir + "/experts-q4_0.bin", T_Q4_0, 18);
+-        else throw std::runtime_error("mtp: FNX_MTP_EXPERTS=" + ex + ": q2_0 or q4_0");
++        else if (ex == "q8_0") experts_blocks(dir + "/experts-q8_0.bin", T_Q8_0, 34);   // the 35B's, from its GGUF (tools/mtp_35b.py)
++        else throw std::runtime_error("mtp: FNX_MTP_EXPERTS=" + ex + ": q2_0, q4_0 or q8_0");
+         std::fprintf(stderr, "fnx: draft layer experts %s\n", ex.c_str());
+         views();
+     }
+@@ -1169,7 +1170,11 @@ struct MtpFiles {
+         constexpr size_t O_D = 2ull * F * ROW_GU, O_GS = O_D + (size_t) H * ROW_D, O_DS = O_GS + 2ull * F * SC_GU * 2;
+         constexpr size_t BLOB = O_DS + (size_t) H * SC_D * 2;
+ #if !FNX_27B
++#if FNX_35B
++        throw std::runtime_error("mtp: the 35B's draft experts come as experts-q8_0.bin (FNX_MTP_EXPERTS=q8_0)");
++#else
+         static_assert(BLOB == 1382400, "Strata's Q2_0 expert blob");
++#endif
+ #endif
+         std::FILE* f = std::fopen(path.c_str(), "rb");
+         if (!f) throw std::runtime_error("mtp: cannot open " + path);
+@@ -2031,7 +2036,7 @@ void card_fields(CardW& c, F f) {
+     f(c.vmap), f(c.head_norm), f(c.head_down), f(c.head_up), f(c.out), f(c.ple_key), f(c.ple_value), f(c.ple_norm_key),
+         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
+ }
+-#if !FNX_27B   // the 27B has no holder (plain loads only)
++#if !FNX_27B && !FNX_35B   // the 27B has no holder (plain loads only); the 35B's sizes differ (it has no holder run either)
+ // 1008: the permanent experts (perm_*, ExpertCache n_dyn; FNX_EXPERT_DYN_GIB) are not in card_fields: the holder never has them
+ static_assert(sizeof(CardW) == 1008, "CardW changed: put what load_card stores in card_fields, then update this size");
+ #endif
+diff --git a/engine/src/model.hpp b/engine/src/model.hpp
+index f00d490..6e82ac2 100644
+--- a/engine/src/model.hpp
++++ b/engine/src/model.hpp
+@@ -40,12 +40,12 @@ constexpr int S27_PP = 256;                            // K/V positions a page (
+ #elif FNX_35B
+ // Qwen4-35B-A3B (qwen4exp like Flash-Next, smaller). Its 16 key / 32 value / 16 query heads do not split over 3 cards, so
+ // the build pads them (exact: the padding heads' weights are zero, their outputs never reach the sums): key heads 16 -> 18
+-// (value heads 32 -> 36, two a key head as in the file), query heads 16 -> 18 (9 a KV head). *_R: the file's counts;
++// (value heads 32 -> 36, two a key head as in the file), query heads 16 -> 24 (12 a KV head, Flash-Next's attention layout). *_R: the file's counts;
+ // model.cpp maps the file's heads into the padded ones (pad_vhead, pad_khead, pad_qhead)
+ constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
+ constexpr int NL = 40, NEXP = 512 / 2, TOPK = 8, FF = 512, FF_SH = 512;
+ constexpr int NKH = 18, NVH = 36, HS = 128;            // recurrent, padded
+-constexpr int NQH = 18, NKVH = 2, HD = 256, NROT = 64; // attention, padded
++constexpr int NQH = 24, NKVH = 2, HD = 256, NROT = 64; // attention, padded to Flash-Next's 12 a KV head (p100_attn.cuh's layout)
+ constexpr int NKH_R = 16, NVH_R = 32, NQH_R = 16;      // the file's
+ #else
+ constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
+diff --git a/engine/tools/mtp_35b.py b/engine/tools/mtp_35b.py
+new file mode 100644
+index 0000000..2551347
+--- /dev/null
++++ b/engine/tools/mtp_35b.py
+@@ -0,0 +1,250 @@
++#!/usr/bin/env python3
++"""Qwen4-35B-A3B's draft (nextn) layer from its GGUF into sFNX's MTP runtime folder (FNX_35B builds).
++
++    python3 tools/mtp_35b.py MODEL-00001-of-0000N.gguf OUT_DIR
++
++Reads blk.<NL> (the nextn layer) and the nextn.* tensors from every shard and writes OUT_DIR/dense.txt + dense.bin
++(the names, kinds and shapes model.cpp's MtpFiles reads for Flash-Next, here at the 35B's sizes) and
++OUT_DIR/experts-q8_0.bin (gate, up, down, each [experts][rows][Q8_0 blocks], the file's bytes as they are; run the
++engine with FNX_MTP_EXPERTS=q8_0). The attention's query heads are padded as the engine pads the main layers
++(model.hpp, FNX_35B: 8 a KV head -> 12, zero rows and zero input blocks for the padding). No dependencies.
++"""
++import math
++import os
++import re
++import struct
++import sys
++
++NQH_R, NKVH, HD, NQH = 16, 2, 256, 24
++QK = 32
++
++TYPES = {0: ("F32", 1, 4), 1: ("F16", 1, 2), 8: ("Q8_0", 32, 34), 30: ("BF16", 1, 2)}
++
++
++def read_gguf(path):
++    f = open(path, "rb")
++    rd = lambda fmt: struct.unpack("<" + fmt, f.read(struct.calcsize("<" + fmt)))[0]
++    rs = lambda: f.read(rd("Q")).decode("utf-8", "replace")
++    scal = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
++
++    def val(t):
++        if t == 8:
++            return rs()
++        if t == 9:
++            at, n = rd("I"), rd("Q")
++            if at == 8:
++                return [rs() for _ in range(n)]
++            sz = struct.calcsize(scal[at])
++            return list(struct.unpack("<" + scal[at] * n, f.read(sz * n)))
++        return rd(scal[t])
++
++    assert f.read(4) == b"GGUF", path
++    rd("I")
++    nt, nkv = rd("Q"), rd("Q")
++    kv = {}
++    for _ in range(nkv):
++        k = rs()
++        kv[k] = val(rd("I"))
++    ts = {}
++    for _ in range(nt):
++        name = rs()
++        nd = rd("I")
++        ne = [rd("Q") for _ in range(nd)]
++        ty, off = rd("I"), rd("Q")
++        ts[name] = (ty, ne, off)
++    align = kv.get("general.alignment", 32)
++    base = (f.tell() + align - 1) // align * align
++    return kv, ts, base, f
++
++
++def shards(first):
++    m = re.match(r"(.*-)(\d{5})(-of-)(\d{5})(\.gguf)$", first)
++    if not m:
++        return [first]
++    n = int(m.group(4))
++    return [f"{m.group(1)}{i:05d}{m.group(3)}{m.group(4)}{m.group(5)}" for i in range(1, n + 1)]
++
++
++class Model:
++    def __init__(self, first):
++        self.t = {}
++        self.kv = None
++        for p in shards(first):
++            kv, ts, base, f = read_gguf(p)
++            if self.kv is None:
++                self.kv = kv
++            for name, (ty, ne, off) in ts.items():
++                self.t[name] = (ty, ne, f, base + off)
++
++    def raw(self, name):
++        ty, ne, f, off = self.t[name]
++        blk, bb = TYPES[ty][1], TYPES[ty][2]
++        n = math.prod(ne)
++        f.seek(off)
++        return ty, ne, f.read(n // blk * bb)
++
++
++def f16(u):
++    s, e, m = (u >> 15) & 1, (u >> 10) & 31, u & 1023
++    v = math.ldexp(m, -24) if e == 0 else (math.inf if e == 31 else math.ldexp(m | 1024, e - 25))
++    return -v if s else v
++
++
++def to_f32(ty, data):
++    """the tensor's values as floats, in order"""
++    if ty == 0:
++        return list(struct.unpack(f"<{len(data) // 4}f", data))
++    if ty == 30:
++        return [struct.unpack("<f", struct.pack("<I", u << 16))[0] for u in struct.unpack(f"<{len(data) // 2}H", data)]
++    if ty == 1:
++        return [f16(u) for u in struct.unpack(f"<{len(data) // 2}H", data)]
++    if ty == 8:
++        out = []
++        for b in range(len(data) // 34):
++            d = f16(struct.unpack_from("<H", data, b * 34)[0])
++            out.extend(d * q for q in struct.unpack_from("<32b", data, b * 34 + 2))
++        return out
++    raise ValueError(ty)
++
++
++def bf16_bytes(vals):
++    out = bytearray()
++    for v in vals:
++        u = struct.unpack("<I", struct.pack("<f", v))[0]
++        u = (u + 0x7FFF + ((u >> 16) & 1)) >> 16   # round to nearest even
++        out += struct.pack("<H", u & 0xFFFF)
++    return bytes(out)
++
++
++def f16_bits(x):
++    return struct.unpack("<H", struct.pack("<e", x))[0]
++
++
++def q8_0_bytes(vals):
++    """ggml quantize_row_q8_0_ref"""
++    out = bytearray()
++    for b in range(0, len(vals), QK):
++        x = vals[b:b + QK]
++        amax = max(abs(v) for v in x)
++        d = amax / 127.0
++        idv = 1.0 / d if d else 0.0
++        out += struct.pack("<H", f16_bits(d))
++        out += struct.pack("<32b", *[int(round(v * idv)) for v in x])
++    return bytes(out)
++
++
++def main():
++    first, out = sys.argv[1], sys.argv[2]
++    m = Model(first)
++    p = "qwen4exp."
++    nl = m.kv[p + "block_count"] - m.kv.get(p + "nextn_predict_layers", 0)
++    b = f"blk.{nl}."
++    n_embd = m.kv[p + "embedding_length"]
++    lr = m.kv[p + "hyper_connection.low_rank"]
++    os.makedirs(out, exist_ok=True)
++    dense = bytearray()
++    idx = []
++
++    def put(name, kind, rows, cols, data):
++        off = len(dense)
++        dense.extend(data)
++        while len(dense) % 64:
++            dense.append(0)
++        idx.append(f"{name} {kind} {rows} {cols} {off} {len(data)}")
++
++    def rows_bytes(name):   # (row bytes, rows, raw) of a 2-D tensor
++        ty, ne, d = m.raw(name)
++        assert ty in TYPES, (name, ty)
++        rb = ne[0] // TYPES[ty][1] * TYPES[ty][2]
++        return ty, ne, rb, d
++
++    def q8(name, dst):     # a Q8_0 matrix as it is
++        ty, ne, rb, d = rows_bytes(name)
++        assert ty == 8, (name, ty)
++        put(dst, "q8_0", ne[1], ne[0], d)
++
++    def f32v(name, dst):
++        ty, ne, d = m.raw(name)
++        v = to_f32(ty, d)
++        put(dst, "f32", 1, len(v), struct.pack(f"<{len(v)}f", *v))
++
++    def bf16m(name, dst, r0=None, r1=None):   # rows [r0, r1) as bf16
++        ty, ne, rb, d = rows_bytes(name)
++        r0 = 0 if r0 is None else r0
++        r1 = ne[1] if r1 is None else r1
++        v = to_f32(ty, d[r0 * rb:r1 * rb])
++        put(dst, "bf16", r1 - r0, ne[0], bf16_bytes(v))
++
++    # the stem: [enorm(e) | hnorm(h)] -> eh_proj per stream (llama.cpp's qwen4exp MTP block): its two column halves
++    ty, ne, rb, d = rows_bytes("nextn.eh_proj.weight") if "nextn.eh_proj.weight" in m.t else rows_bytes(b + "nextn.eh_proj.weight")
++    assert ty == 8 and ne[0] == 2 * n_embd and ne[1] == n_embd
++    half = rb // 2
++    put("fc_embedding.weight", "q8_0", n_embd, n_embd, b"".join(d[r * rb:r * rb + half] for r in range(ne[1])))
++    put("fc_hidden.weight", "q8_0", n_embd, n_embd, b"".join(d[r * rb + half:(r + 1) * rb] for r in range(ne[1])))
++    nx = lambda s: ("nextn." + s) if ("nextn." + s) in m.t else (b + "nextn." + s)
++    f32v(nx("hc_head_norm.weight"), "hyper_connection_mixer.hc_norm.weight")
++    bf16m(nx("hc_head_down.weight"), "hyper_connection_mixer.input_mix_weight_down.weight")
++    bf16m(nx("hc_head_up.weight"), "hyper_connection_mixer.input_mix_weight_up.weight")
++    for h, src in (("attn_hyper_connection", "hc_attn_"), ("mlp_hyper_connection", "hc_ffn_")):
++        bf16m(b + src + "down_inject.weight", f"{h}.block_inject_weight.weight", lr, lr + 4)
++        f32v(b + src + "norm.weight", f"{h}.hc_norm.weight")
++        bf16m(b + src + "down_inject.weight", f"{h}.input_mix_weight_down.weight", 0, lr)
++        bf16m(b + src + "up.weight", f"{h}.input_mix_weight_up.weight")
++    bf16m(b + "ffn_gate_inp.weight", "mlp.gate.weight")
++    q8(b + "ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight")
++    q8(b + "ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight")
++    q8(b + "ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight")
++    ty, ne, dd = m.raw(b + "ffn_gate_inp_shexp.weight")
++    put("mlp.shared_expert_gate.weight", "bf16", 1, ne[0], bf16_bytes(to_f32(ty, dd)))
++    # the indexer: [q 512 | k 128] rows, Q8_0 (the file's are BF16)
++    tq, nq, dq = m.raw(b + "indexer.q_proj.weight")
++    tk, nk, dk = m.raw(b + "indexer.k_proj.weight")
++    vals = to_f32(tq, dq) + to_f32(tk, dk)
++    put("self_attn.indexer.index_qk_proj.weight", "q8_0", nq[1] + nk[1], nq[0], q8_0_bytes(vals))
++    f32v(b + "indexer.k_norm.weight", "self_attn.indexer.k_layernorm.weight")
++    f32v(b + "indexer.q_norm.weight", "self_attn.indexer.q_layernorm.weight")
++    f32v(b + "attn_k_norm.weight", "self_attn.k_norm.weight")
++    q8(b + "attn_k.weight", "self_attn.k_proj.weight")
++    # o_proj: input blocks of the padded heads (zero blocks for the padding)
++    ty, ne, rb, d = rows_bytes(b + "attn_output.weight")
++    qpk_r, qpk = NQH_R // NKVH, NQH // NKVH
++    hb = HD // QK
++    zero = bytes(34)
++    o = bytearray()
++    for r in range(ne[1]):
++        row = d[r * rb:(r + 1) * rb]
++        for hp in range(NQH):
++            g, i = divmod(hp, qpk)
++            for j in range(hb):
++                o += row[((g * qpk_r + i) * hb + j) * 34:((g * qpk_r + i) * hb + j + 1) * 34] if i < qpk_r else zero
++    put("self_attn.o_proj.weight", "q8_0", ne[1], NQH * HD, bytes(o))
++    f32v(b + "attn_q_norm.weight", "self_attn.q_norm.weight")
++    # q_proj: q | gate rows per head (2 HD), the padded heads' rows zero
++    ty, ne, rb, d = rows_bytes(b + "attn_q.weight")
++    q = bytearray()
++    for hp in range(NQH):
++        g, i = divmod(hp, qpk)
++        if i < qpk_r:
++            h = g * qpk_r + i
++            q += d[h * 2 * HD * rb:(h + 1) * 2 * HD * rb]
++        else:
++            q += bytes(2 * HD * rb)
++    put("self_attn.q_proj.weight", "q8_0", NQH * 2 * HD, ne[0], bytes(q))
++    q8(b + "attn_v.weight", "self_attn.v_proj.weight")
++    f32v(nx("enorm.weight"), "pre_fc_norm_embedding.weight")
++    f32v(nx("hnorm.weight"), "pre_fc_norm_hidden.weight")
++    with open(os.path.join(out, "dense.bin"), "wb") as fo:
++        fo.write(dense)
++    with open(os.path.join(out, "dense.txt"), "w") as fo:
++        fo.write("\n".join(idx) + "\n")
++    # the routed experts: gate, up, down, the file's Q8_0 bytes
++    with open(os.path.join(out, "experts-q8_0.bin"), "wb") as fo:
++        for name in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"):
++            ty, ne, d = m.raw(b + name + ".weight")
++            assert ty == 8, (name, ty)
++            fo.write(d)
++    print(f"{out}: {len(idx)} dense tensors ({len(dense) >> 20} MiB), experts-q8_0.bin from {b}*_exps")
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.53.0
+

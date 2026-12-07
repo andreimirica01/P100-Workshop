@@ -1,0 +1,8 @@
+*.log
+__pycache__/
+
+# kept locally, not in the repo (2026-12-07): only engines, their settings and the bench charts are published
+apps/
+models/
+bench/*
+!bench/charts/

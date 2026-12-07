@@ -1,0 +1,15 @@
+# /etc/systemd/system/inkling2-gate.service
+# /etc/systemd/system/inkling2-gate.service: the API-key gate on 0.0.0.0:8080 in front of Inkling (127.0.0.1:8081).
+# Starts and stops with inkling2.service; conflicts with the other model services, which use :8080 themselves.
+[Unit]
+Description=API-key gate :8080 -> Inkling 2 Mini (127.0.0.1:8081)
+BindsTo=inkling2.service
+After=inkling2.service
+Conflicts=strata.service strata-split.service llama27b.service
+
+[Service]
+User=<user>
+Group=<user>
+ExecStart=/usr/bin/python3 /home/<user>/engines/scream-inkling2/inkling2-gate/inkling_gate.py --bind 0.0.0.0 --port 8080 --upstream 127.0.0.1:8081
+Restart=on-failure
+RestartSec=3

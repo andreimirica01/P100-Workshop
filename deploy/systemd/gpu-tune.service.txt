@@ -1,0 +1,13 @@
+# /etc/systemd/system/gpu-tune.service
+[Unit]
+Description=Tesla P100 persistence mode + max application clocks
+After=systemd-modules-load.service
+Before=strata.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gpu-tune.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

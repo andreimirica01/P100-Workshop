@@ -1,0 +1,21 @@
+[Unit]
+Description=Strata split engine on 3x P100: Qwen4-35B-A3B Q8_0 (padded-head 35B build, 512K, arena)
+After=network-online.target gpu-tune.service
+Wants=network-online.target gpu-tune.service
+Conflicts=strata.service strata-split.service llama27b.service inkling2.service inkling2-gate.service strata-split3-abl.service strata-split3-q4.service
+
+[Service]
+Type=simple
+User=<user>
+Group=<user>
+WorkingDirectory=/home/<user>/engines/kenzu-x99/kenzu-x99
+ExecStart=/bin/bash /home/<user>/engines/kenzu-x99/kenzu-x99/run.sh /home/<user>/engines/p100-split/p100-data --config /home/<user>/engines/p100-split/p100-data/profile-server-3gpu-35b.json --host 0.0.0.0 --port 8080
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=900
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

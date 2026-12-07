@@ -1,0 +1,349 @@
+From d80f7323531f15e031cc5cde882c46e6ffeb7ded Mon Sep 17 00:00:00 2001
+From: andreimirica01 <andreimirica01@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 13:27:59 +0200
+Subject: [PATCH 2/6] WIP: Qwen4-35B-A3B build (FNX_35B): padded geometry,
+ load-time rewrite
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ build.sh                  |   3 +-
+ engine/CMakeLists.txt     |   8 ++-
+ engine/src/card_split.hpp |   6 ++
+ engine/src/gguf.cpp       | 144 ++++++++++++++++++++++++++++++++++++++
+ engine/src/gguf.hpp       |   1 +
+ engine/src/model.cpp      |   8 ++-
+ engine/src/model.hpp      |  25 +++++++
+ 7 files changed, 190 insertions(+), 5 deletions(-)
+
+diff --git a/build.sh b/build.sh
+index 6fab0ce..1ef5c6a 100755
+--- a/build.sh
++++ b/build.sh
+@@ -7,6 +7,7 @@
+ #   PF_JOB=64 bash build.sh                         # the default until 17 Nov 2026: prompt-path jobs of 64 rows
+ #
+ # Environment:
++#   MODEL     35b: Qwen4-35B-A3B (padded heads, engine/src/model.hpp); default: Flash-Next
+ #   CARDS     2 (default) or 3 Pascal cards; the 3-card profile targets GSQ-RCO IQ3_S.
+ #   PF_JOB    rows of one expert per prompt-path job, a compile-time constant: 96 (default: our production for all three
+ #             models, UD-Q4_K_XL since 16 Nov 2026, Edge0-145B and IQ3_S since 17 Nov) or 64 (our production until then:
+@@ -63,7 +64,7 @@ say "llama.cpp headers at $LLAMA_COMMIT; engine/src/iq3s_x.cuh matches them"
+ # --- configure and build (the production build: Release, sm_60, 2 cards, prompt-path jobs of 96 rows)
+ cmake -S "$HERE" -B "$B" -DCMAKE_BUILD_TYPE=Release \
+   -DCMAKE_CUDA_COMPILER="$NVCC" -DCMAKE_CUDA_HOST_COMPILER="$HOSTCXX" -DCMAKE_CXX_COMPILER="$HOSTCXX" \
+-  -DCMAKE_CUDA_ARCHITECTURES=60 -DSTRATA_SPLIT_ARCH=60 -DSTRATA_SPLIT_CARDS="$CARDS" -DSTRATA_SPLIT_PF_JOB="$PF_JOB" \
++  -DCMAKE_CUDA_ARCHITECTURES=60 -DSTRATA_SPLIT_ARCH=60 -DSTRATA_SPLIT_CARDS="$CARDS" -DSTRATA_SPLIT_PF_JOB="$PF_JOB" -DSTRATA_SPLIT_35B=$([ "${MODEL:-}" = 35b ] && echo ON || echo OFF) \
+   -DSTRATA_GGML_DIR="$GG" ${CUDA:+-DCUDAToolkit_ROOT="$CUDA"}
+ say "building with $JOBS jobs, prompt-path jobs of $PF_JOB rows (a full build took about 20 minutes on 2 x Xeon Bronze 3106; kernels_p2.cu alone about 17)"
+ nice -n 10 cmake --build "$B" --target "strata-split-$CARDS" -j "$JOBS"
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 20c6705..16e178d 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -62,6 +62,12 @@ elseif(NOT STRATA_SPLIT_ARCH)
+ endif()
+ 
+ set(_sp ${CMAKE_CURRENT_SOURCE_DIR})
++option(STRATA_SPLIT_35B "sFNX for Qwen4-35B-A3B (padded heads, model.hpp)" OFF)
++if(STRATA_SPLIT_35B)
++  set(_fnx_35b 1)
++else()
++  set(_fnx_35b 0)
++endif()
+ set(_sp_engine
+     ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/moe_mma.cu ${_sp}/src/p100_moe.cu ${_sp}/src/engine.cu
+     ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
+@@ -110,7 +116,7 @@ foreach(_n ${STRATA_SPLIT_CARDS})
+   endif()
+   target_include_directories(${_t} PRIVATE ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda ${STRATA_GGML_DIR}/ggml/src
+                              ${STRATA_GGML_DIR}/ggml/include)
+-  target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
++  target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_35B=${_fnx_35b} FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
+                              FNX_DIR="${_sp}")
+   target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+   set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+diff --git a/engine/src/card_split.hpp b/engine/src/card_split.hpp
+index 8b76e1b..4daa86c 100644
+--- a/engine/src/card_split.hpp
++++ b/engine/src/card_split.hpp
+@@ -80,10 +80,16 @@ constexpr bool all_sound() {
+     return true;
+ }
+ }  // namespace split_check
++#if !FNX_35B   // the tables are Flash-Next's
+ static_assert(split_check::matches(split_check::K3, split_check::V3, split_check::F3), "the split rule moves three cards' split");
+ static_assert(split_check::matches(split_check::K2, split_check::V2, split_check::F2), "the split rule moves two cards' split");
++#endif
+ static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
++#if FNX_35B   // padded to 18 key and query heads: 2, 3 and 6 cards
++static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(6), "the 35B build splits over 2, 3 or 6 cards");
++#else
+ static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(4) && ncard_ok(6) && ncard_ok(8) && !ncard_ok(5) && !ncard_ok(7) && !ncard_ok(9),
+               "the supported counts are 2, 3, 4, 6 and 8 (the Makefile's list)");
++#endif
+ 
+ }  // namespace fnx
+diff --git a/engine/src/gguf.cpp b/engine/src/gguf.cpp
+index f6c877b..6beef86 100644
+--- a/engine/src/gguf.cpp
++++ b/engine/src/gguf.cpp
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <cerrno>
+ #include <chrono>
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -15,6 +16,7 @@
+ #include <stdexcept>
+ 
+ #include "tensor_convert.hpp"
++#include "model.hpp"   // FNX_35B: the padded heads (pad_35b)
+ 
+ namespace fnx {
+ 
+@@ -115,6 +117,148 @@ Gguf::Gguf(const std::string& first) {
+     }
+     if (const char* d = std::getenv("FNX_LATENT")) add_latent(d);   // edge0_patch.py
+     convert_small_tensors();
++    pad_35b();
++}
++
++// FNX_35B (model.hpp): Qwen4-35B-A3B's file as the loader reads Flash-Next's. Its merged tensors (attn_qkv_gate = [qkv | gate],
++// ssm_beta_alpha = [beta | alpha], hc_*_down_inject = [down | inject], rows one after the other: llama.cpp's create_merged) become
++// the separate ones, as views into the file where nothing moves; the tensors indexed by a key, value or query head are written
++// again with the build's padded heads (zero rows / columns for the padding: those heads compute zeros that no sum reads)
++void Gguf::pad_35b() {
++#if FNX_35B
++    auto add = [&](const std::string& name, uint32_t type, int64_t ne0, int64_t ne1, std::vector<uint8_t>&& bytes, int dims) {
++        owned_.emplace_back(std::move(bytes));
++        Tensor t;
++        t.name = name;
++        t.type = type;
++        t.ne[0] = ne0;
++        t.ne[1] = ne1;
++        t.n_dims = dims;
++        t.data = owned_.back().data();
++        t.nbytes = owned_.back().size();
++        t.shard = -1;
++        tensors_[name] = t;
++    };
++    auto view = [&](const std::string& name, const Tensor& s, int64_t r0, int64_t r1) {
++        const size_t rb = s.row_bytes();
++        Tensor t = s;
++        t.name = name;
++        t.ne[1] = r1 - r0;
++        t.data = s.data + (size_t) r0 * rb;
++        t.nbytes = (size_t) (r1 - r0) * rb;
++        if (t.shard >= 0) t.offset += (uint64_t) r0 * rb;
++        tensors_[name] = t;
++    };
++    // rows of s (-1: a row of zeros, which is zero in every type the file uses: Q8_0's scale 0 and values 0, F32 0)
++    auto rows_of = [&](const std::string& name, const Tensor& s, const std::vector<int>& rows) {
++        const size_t rb = s.row_bytes();
++        std::vector<uint8_t> h(rows.size() * rb, 0);
++        for (size_t i = 0; i < rows.size(); ++i) {
++            if (rows[i] < 0) continue;
++            if (rows[i] >= s.nrows()) throw std::runtime_error("pad_35b: " + s.name + " has no row " + std::to_string(rows[i]));
++            std::memcpy(&h[i * rb], s.data + (size_t) rows[i] * rb, rb);
++        }
++        add(name, s.type, s.ne[0], (int64_t) rows.size(), std::move(h), 2);
++    };
++    // every row's input blocks `blocks` (-1: a zero block)
++    auto cols_of = [&](const std::string& name, const Tensor& s, const std::vector<int>& blocks) {
++        const TypeInfo ti = type_info(s.type);
++        const size_t src = s.row_bytes(), dst = blocks.size() * ti.bytes;
++        std::vector<uint8_t> h((size_t) s.ne[1] * dst, 0);
++        for (int64_t r = 0; r < s.ne[1]; ++r)
++            for (size_t b = 0; b < blocks.size(); ++b)
++                if (blocks[b] >= 0) std::memcpy(&h[(size_t) r * dst + b * ti.bytes], s.data + (size_t) r * src + (size_t) blocks[b] * ti.bytes, ti.bytes);
++        add(name, s.type, (int64_t) blocks.size() * ti.block, s.ne[1], std::move(h), 2);
++    };
++    auto f32_vec = [&](const std::string& name, const Tensor& s, const std::vector<int>& idx) {   // a 1-D F32 tensor's values
++        if (s.type != T_F32) throw std::runtime_error("pad_35b: " + s.name + " is not F32");
++        std::vector<uint8_t> h(idx.size() * 4, 0);
++        for (size_t i = 0; i < idx.size(); ++i)
++            if (idx[i] >= 0) std::memcpy(&h[i * 4], s.data + (size_t) idx[i] * 4, 4);
++        add(name, T_F32, (int64_t) idx.size(), 1, std::move(h), 1);
++    };
++    // the file's value head of padded value head v' (-1: padding), its key head of padded key head k'
++    auto fv = [](int vp) { const int s = vp / NKH, k = vp % NKH; return k < NKH_R ? s * NKH_R + k : -1; };
++    auto fk = [](int kp) { return kp < NKH_R ? kp : -1; };
++    auto fq = [](int hp) { const int g = hp / (NQH / NKVH), i = hp % (NQH / NKVH); return i < NQH_R / NKVH ? g * (NQH_R / NKVH) + i : -1; };
++    auto chans = [&](int head, int base, int width) {   // a head's channel rows (or -1s)
++        std::vector<int> r;
++        for (int i = 0; i < width; ++i) r.push_back(head < 0 ? -1 : base + head * width + i);
++        return r;
++    };
++    const int KD = NKH_R * HS, VD = NVH_R * HS;   // the file's key and value widths
++    int n = 0;
++    for (int l = 0; l < NL; ++l) {
++        const std::string b = "blk." + std::to_string(l) + ".";
++        for (const char* h : {"hc_attn_", "hc_ffn_"})
++            if (const Tensor* di = find(b + h + "down_inject.weight")) {
++                view(b + h + "down.weight", *di, 0, LR);
++                view(b + h + "inject.weight", *di, LR, LR + HC);
++            }
++        if (const Tensor* qg = find(b + "attn_qkv_gate.weight")) {   // a recurrent layer
++            std::vector<int> qkv, z, conv, ab_b, ab_a, hv, ob;
++            for (int kp = 0; kp < NKH; ++kp) for (int r : chans(fk(kp), 0, HS)) qkv.push_back(r);
++            for (int kp = 0; kp < NKH; ++kp) for (int r : chans(fk(kp), KD, HS)) qkv.push_back(r);
++            for (int vp = 0; vp < NVH; ++vp) for (int r : chans(fv(vp), 2 * KD, HS)) qkv.push_back(r);
++            for (int vp = 0; vp < NVH; ++vp) for (int r : chans(fv(vp), 2 * KD + VD, HS)) z.push_back(r);
++            for (int r : qkv) conv.push_back(r);   // the conv's channels are qkv's
++            for (int vp = 0; vp < NVH; ++vp) {
++                const int v = fv(vp);
++                ab_b.push_back(v);
++                ab_a.push_back(v < 0 ? -1 : NVH_R + v);
++                hv.push_back(v);
++                for (int j = 0; j < HS / 32; ++j) ob.push_back(v < 0 ? -1 : v * (HS / 32) + j);
++            }
++            rows_of(b + "attn_qkv.weight", *qg, qkv);
++            rows_of(b + "attn_gate.weight", *qg, z);
++            const Tensor& ba = t(b + "ssm_beta_alpha.weight");
++            rows_of(b + "ssm_beta.weight", ba, ab_b);
++            rows_of(b + "ssm_alpha.weight", ba, ab_a);
++            const Tensor sa = t(b + "ssm_a"), dt = t(b + "ssm_dt.bias"), cv = t(b + "ssm_conv1d.weight"), so = t(b + "ssm_out.weight");
++            f32_vec(b + "ssm_a", sa, hv);
++            f32_vec(b + "ssm_dt.bias", dt, hv);
++            rows_of(b + "ssm_conv1d.weight", cv, conv);
++            cols_of(b + "ssm_out.weight", so, ob);
++            ++n;
++        }
++        if (const Tensor* q = find(b + "attn_q.weight")) {   // an attention layer: q | gate rows per head, wo's input blocks per head
++            const Tensor qt = *q, ot = t(b + "attn_output.weight");
++            std::vector<int> qr, ob;
++            for (int hp = 0; hp < NQH; ++hp) {
++                const int h = fq(hp);
++                for (int r : chans(h, 0, 2 * HD)) qr.push_back(r);
++                for (int j = 0; j < HD / 32; ++j) ob.push_back(h < 0 ? -1 : h * (HD / 32) + j);
++            }
++            rows_of(b + "attn_q.weight", qt, qr);
++            cols_of(b + "attn_output.weight", ot, ob);
++            ++n;
++        }
++    }
++    // the PLE block's conv as F32 (the file's is F16)
++    for (auto& kv : tensors_) {
++        const Tensor& s = kv.second;
++        if (s.name.find("ple_conv1d.weight") == std::string::npos || s.type != T_F16) continue;
++        const size_t cnt = (size_t) (s.ne[0] * s.ne[1]);
++        std::vector<uint8_t> h(cnt * 4);
++        for (size_t i = 0; i < cnt; ++i) {
++            uint16_t u;
++            std::memcpy(&u, s.data + i * 2, 2);
++            const uint32_t sg = (uint32_t) (u >> 15) << 31, e = (u >> 10) & 31u, m = u & 1023u;
++            float f;
++            if (e == 0) f = std::ldexp((float) m, -24);
++            else if (e == 31) f = m ? NAN : INFINITY;
++            else f = std::ldexp((float) (m | 1024u), (int) e - 25);
++            uint32_t bits;
++            std::memcpy(&bits, &f, 4);
++            bits |= sg;
++            std::memcpy(&h[i * 4], &bits, 4);
++        }
++        add(s.name, T_F32, s.ne[0], s.ne[1], std::move(h), 2);
++        break;
++    }
++    std::fprintf(stderr, "gguf: 35B: %d layers' heads padded (key %d -> %d, value %d -> %d, query %d -> %d), merged tensors split\n", n,
++                 NKH_R, NKH, NVH_R, NVH, NQH_R, NQH);
++#endif
+ }
+ 
+ // A file with routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set) also keeps its dense matrices, routers,
+diff --git a/engine/src/gguf.hpp b/engine/src/gguf.hpp
+index 5a3f353..38b3843 100644
+--- a/engine/src/gguf.hpp
++++ b/engine/src/gguf.hpp
+@@ -89,6 +89,7 @@ private:
+     int converted_ = 0;
+     void load_shard(const std::string& path, bool meta);
+     void convert_small_tensors();
++    void pad_35b();   // FNX_35B: the merged tensors split, the heads padded (model.hpp)
+     // FNX_LATENT (edge0_patch.py): the files of Edge0's latent MoE as tensors of this file (see gguf.cpp)
+     bool latent_ = false;
+     int map_raw(const std::string& path, size_t want);
+diff --git a/engine/src/model.cpp b/engine/src/model.cpp
+index 01b8b04..5fb789e 100644
+--- a/engine/src/model.cpp
++++ b/engine/src/model.cpp
+@@ -1487,14 +1487,16 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+         throw std::runtime_error("27b: this GGUF's geometry is not Qwen3.8-27B's");
+ #else
+     const std::string p = "qwen4exp.";
+-    if (g.i(p + "block_count") != NL || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
+-        g.i(p + "ssm.group_count") != NKH || g.i(p + "ssm.time_step_rank") != NVH || g.i(p + "attention.head_count") != NQH ||
++    // block_count holds a draft (nextn) layer too where the file carries one (the 35B's); the head counts are the file's (*_R: FNX_35B pads them)
++    const int64_t nextn = g.has_key(p + "nextn_predict_layers") ? g.i(p + "nextn_predict_layers") : 0;
++    if (g.i(p + "block_count") != NL + nextn || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
++        g.i(p + "ssm.group_count") != NKH_R || g.i(p + "ssm.time_step_rank") != NVH_R || g.i(p + "attention.head_count") != NQH_R ||
+         g.i(p + "attention.head_count_kv") != NKVH || g.i(p + "hyper_connection.count") != HC ||
+         g.i(p + "hyper_connection.low_rank") != LR || g.i(p + "expert_feed_forward_length") != FF ||
+         g.i(p + "attention.indexer.head_count") != QSA_HEADS || g.i(p + "attention.indexer.key_length") != QSA_KEY ||
+         g.i(p + "attention.indexer.top_k") != QSA_TOP_K || g.i(p + "expert_used_count") != TOPK ||
+         g.i(p + "rope.dimension_count") != NROT)
+-        throw std::runtime_error("fnx: this GGUF's geometry is not Flash-Next's");
++        throw std::runtime_error(FNX_35B ? "fnx: this GGUF's geometry is not Qwen4-35B-A3B's" : "fnx: this GGUF's geometry is not Flash-Next's");
+     // the shared expert is split by the routed experts' ff ranges (CardW ff0, ff1)
+     for (int l = 0; l < NL; ++l) {
+         const std::string b = "blk." + std::to_string(l) + ".";
+diff --git a/engine/src/model.hpp b/engine/src/model.hpp
+index 1f5d848..f00d490 100644
+--- a/engine/src/model.hpp
++++ b/engine/src/model.hpp
+@@ -24,6 +24,9 @@ constexpr int NCARD = FNX_NCARD;
+ #ifndef FNX_27B
+ #error "FNX_27B is unset: build through the Makefile (make FNX_MODEL=fnx or 27b)"
+ #endif
++#ifndef FNX_35B
++#define FNX_35B 0   // Qwen4-35B-A3B (CMake STRATA_SPLIT_35B=ON, build.sh MODEL=35b)
++#endif
+ #if FNX_27B
+ constexpr int N = 5120, HC = 4, D = N * HC, LR = 320;
+ constexpr int NL = 64, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
+@@ -34,11 +37,29 @@ constexpr int FFD = 17408;                             // the dense FFN's width
+ constexpr int ffd_lo(int n, int c) { return 32 * (c * (FFD / 32 / n) + (c < FFD / 32 % n ? c : FFD / 32 % n)); }
+ constexpr int FFD_CARD_MAX = (FFD + 32 * NCARD - 1) / (32 * NCARD) * 32;
+ constexpr int S27_PP = 256;                            // K/V positions a page (s27_attn.cuh)
++#elif FNX_35B
++// Qwen4-35B-A3B (qwen4exp like Flash-Next, smaller). Its 16 key / 32 value / 16 query heads do not split over 3 cards, so
++// the build pads them (exact: the padding heads' weights are zero, their outputs never reach the sums): key heads 16 -> 18
++// (value heads 32 -> 36, two a key head as in the file), query heads 16 -> 18 (9 a KV head). *_R: the file's counts;
++// model.cpp maps the file's heads into the padded ones (pad_vhead, pad_khead, pad_qhead)
++constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
++constexpr int NL = 40, NEXP = 512 / 2, TOPK = 8, FF = 512, FF_SH = 512;
++constexpr int NKH = 18, NVH = 36, HS = 128;            // recurrent, padded
++constexpr int NQH = 18, NKVH = 2, HD = 256, NROT = 64; // attention, padded
++constexpr int NKH_R = 16, NVH_R = 32, NQH_R = 16;      // the file's
+ #else
+ constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
+ constexpr int NL = 48, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
+ constexpr int NKH = 16, NVH = 48, HS = 128;            // recurrent: key heads, value heads, head size
+ constexpr int NQH = 24, NKVH = 2, HD = 256, NROT = 64; // attention
++constexpr int NKH_R = NKH, NVH_R = NVH, NQH_R = NQH;
++#endif
++#if !FNX_27B
++// the file's head -> the build's (identity unless the build pads, FNX_35B): value head v = s * NKH_R + k, key head k,
++// query head h = g * (NQH_R / NKVH) + i of KV head g
++constexpr int pad_vhead(int v) { return v / NKH_R * NKH + v % NKH_R; }
++constexpr int pad_khead(int k) { return k; }
++constexpr int pad_qhead(int h) { return h / (NQH_R / NKVH) * (NQH / NKVH) + h % (NQH_R / NKVH); }
+ #endif
+ constexpr int MAXT = 16;                               // rows per window
+ // the indexer's key width: qsa.cuh's QSA_DIM is defined from this, tying the loader's checks to what k_idx_proj and
+@@ -47,7 +68,11 @@ constexpr int MAXT = 16;                               // rows per window
+ constexpr int QSA_KEY = 128;
+ constexpr int QSA_HEADS = 4;                             // indexer query heads: the qk projection is QSA_HEADS + 1 of these
+ constexpr int QSA_TOP_K = 2048;                          // indexer positions kept (metadata top_k): qsa.cuh's QSA_TOP is this over the pool
++#if FNX_35B
++constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 128;
++#else
+ constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 160;
++#endif
+ 
+ }  // namespace fnx
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,37 @@
+# /etc/systemd/system/inkling2.service
+# /etc/systemd/system/inkling2.service: Thinking Machines' Inkling 2 Mini on both P100s with Scream P100's own engine
+# (branch inkling2, checked out at /home/<user>/engines/scream-inkling2/scream-inkling2), 256k context (KV in f16, exact), pictures on.
+# The ink2 server has no API key and listens on 127.0.0.1:8081 only; inkling2-gate.service puts the key in front on :8080.
+# Only one model at a time: it conflicts with the Flash Next and 27B services. Chosen from the switch page (:8070).
+[Unit]
+Description=Inkling 2 Mini on the P100s (Scream P100 ink2 engine, 256k) behind the key gate on :8080
+After=network-online.target gpu-tune.service
+Wants=network-online.target gpu-tune.service inkling2-gate.service
+Conflicts=strata.service strata-split.service llama27b.service
+
+[Service]
+User=<user>
+Group=<user>
+WorkingDirectory=/home/<user>/engines/scream-inkling2/scream-inkling2
+Environment=INK2_LOG=/home/<user>/engines/scream-inkling2/inkling2-data/ink2-8081.log
+ExecStart=/bin/bash /home/<user>/engines/scream-inkling2/scream-inkling2/engine-inkling2/run.sh /home/<user>/engines/scream-inkling2/inkling2-data 256k 8081
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
+
+# /etc/systemd/system/inkling2.service.d/abliterate.conf
+# Hermes 2026-11-30: patched engine with the refusal direction always ablated (x1). Remove this file + daemon-reload + restart to go back to stock.
+[Service]
+WorkingDirectory=/home/<user>/engines/scream-inkling2/scream-inkling2-abl
+Environment=INK2_ABL=/home/<user>/engines/scream-inkling2/inkling2-data/inkling2_refusal.f32
+Environment=INK2_ABL_X=1
+ExecStart=
+ExecStart=/bin/bash /home/<user>/engines/scream-inkling2/scream-inkling2-abl/engine-inkling2/run.sh /home/<user>/engines/scream-inkling2/inkling2-data 256k 8081
+
+# /etc/systemd/system/inkling2.service.d/zz-ai-switch-settings.conf
+[Service]
+# the dashboard's model settings (ai-switch); a missing file = the defaults
+EnvironmentFile=-/home/<user>/ai-switch/settings/inkling2.env

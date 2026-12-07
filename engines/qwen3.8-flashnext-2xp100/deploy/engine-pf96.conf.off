@@ -1,0 +1,6 @@
+# 2026-11-22: the same engine code rebuilt with 96-row prompt-path jobs (Scream P100 commit 404de0a: long reads +5 %).
+# Binary: /home/<user>/engines/p100-split/p100-builds/pf96/split/strata-split-2 (sha256 804ebc10...). Undo: delete this file,
+# systemctl daemon-reload, systemctl restart strata-split (back to /home/<user>/engines/p100-split/p100-split/build/split/strata-split-2).
+[Service]
+ExecStart=
+ExecStart=/bin/bash /home/<user>/engines/p100-split/p100-split/run.sh /home/<user>/engines/p100-split/p100-data --config /home/<user>/engines/p100-split/p100-data/profile-server-abl-pf96.json --host 0.0.0.0 --port 8080
